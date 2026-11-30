@@ -1,9 +1,9 @@
+import os
 import json
 import re
 import chromadb
 
 from pathlib import Path
-from sentence_transformers import SentenceTransformer, CrossEncoder
 from rank_bm25 import BM25Okapi
 
 
@@ -67,73 +67,70 @@ DOMAIN_EXPANSIONS = {
 
 
 # ==========================================
-# 2. LOAD EMBEDDING MODEL
+# 2. LAZY-LOADED RESOURCES (SAVES 600MB RAM ON BOOT)
 # ==========================================
 
-print("Loading embedding model...", flush=True)
-
-model = SentenceTransformer(MODEL_NAME)
-
-
-# ==========================================
-# 3. LOAD RERANKING MODEL
-# ==========================================
-
-print("Loading cross-encoder reranking model...", flush=True)
-
-reranker = CrossEncoder(RERANKER_NAME)
-
-print("Reranking model loaded!", flush=True)
+_model = None
+_reranker = None
+_client = None
+_collection = None
+_chunks = None
+_bm25 = None
 
 
-# ==========================================
-# 4. CONNECT TO CHROMADB
-# ==========================================
-
-print(f"Connecting to ChromaDB at: {DB_PATH}", flush=True)
-
-if not DB_PATH.exists():
-    raise FileNotFoundError(
-        f"ChromaDB directory not found: {DB_PATH}"
-    )
-
-client = chromadb.PersistentClient(
-    path=str(DB_PATH)
-)
-
-collection = client.get_or_create_collection(
-    name=COLLECTION_NAME
-)
-
-print(
-    f"ChromaDB connected! "
-    f"Collection contains {collection.count()} chunks.",
-    flush=True
-)
+def _get_model():
+    global _model
+    if _model is None:
+        print("[RAG] Loading embedding model on demand...", flush=True)
+        from sentence_transformers import SentenceTransformer
+        _model = SentenceTransformer(MODEL_NAME)
+    return _model
 
 
-# ==========================================
-# 5. LOAD DOCUMENT CHUNKS
-# ==========================================
+def _get_reranker():
+    global _reranker
+    if os.getenv("DISABLE_RERANKER", "true").lower() in {"1", "true", "yes"}:
+        return None
+    if _reranker is None:
+        try:
+            print("[RAG] Loading cross-encoder reranker on demand...", flush=True)
+            from sentence_transformers import CrossEncoder
+            _reranker = CrossEncoder(RERANKER_NAME)
+        except Exception as e:
+            print(f"[RAG] Skipping cross-encoder reranker to save RAM: {e}", flush=True)
+            _reranker = None
+    return _reranker
 
-print(f"Loading document chunks from: {CHUNKS_FILE}", flush=True)
 
-if not CHUNKS_FILE.exists():
-    raise FileNotFoundError(
-        f"chunks.jsonl not found: {CHUNKS_FILE}"
-    )
+def _get_collection():
+    global _client, _collection
+    if _collection is None:
+        if not DB_PATH.exists():
+            return None
+        _client = chromadb.PersistentClient(path=str(DB_PATH))
+        _collection = _client.get_or_create_collection(name=COLLECTION_NAME)
+    return _collection
 
-chunks = []
 
-with open(CHUNKS_FILE, "r", encoding="utf-8") as file:
-    for line in file:
-        if line.strip():
-            chunks.append(json.loads(line))
+def _get_chunks():
+    global _chunks
+    if _chunks is None:
+        _chunks = []
+        if CHUNKS_FILE.exists():
+            with open(CHUNKS_FILE, "r", encoding="utf-8") as file:
+                for line in file:
+                    if line.strip():
+                        _chunks.append(json.loads(line))
+    return _chunks
 
-if not chunks:
-    raise ValueError("No document chunks found!")
 
-print(f"Loaded {len(chunks)} chunks!", flush=True)
+def _get_bm25():
+    global _bm25
+    if _bm25 is None:
+        chunks_list = _get_chunks()
+        tokenized_corpus = [tokenize(item.get("text", "")) for item in chunks_list]
+        _bm25 = BM25Okapi(tokenized_corpus)
+    return _bm25
 
 
 # ==========================================
@@ -198,48 +195,30 @@ def expand_query(question, verbose=False):
 
 
 # ==========================================
-# 8. INITIALIZE BM25
-# ==========================================
-
-print("Building BM25 index...", flush=True)
-
-tokenized_corpus = [
-    tokenize(item.get("text", ""))
-    for item in chunks
-]
-
-bm25 = BM25Okapi(tokenized_corpus)
-
-print("BM25 index ready!", flush=True)
-
-print(
-    "Hybrid retrieval and reranking system initialized!",
-    flush=True
-)
-
-
-# ==========================================
-# 9. VECTOR SEARCH
+# 8. VECTOR SEARCH
 # ==========================================
 
 def vector_search(query, top_k=20):
-    collection_count = collection.count()
+    coll = _get_collection()
+    if coll is None:
+        return []
 
+    collection_count = coll.count()
     if collection_count == 0:
         return []
 
-    query_embedding = model.encode(
+    model_inst = _get_model()
+    query_embedding = model_inst.encode(
         query,
         normalize_embeddings=True
     ).tolist()
 
-    results = collection.query(
+    results = coll.query(
         query_embeddings=[query_embedding],
         n_results=min(top_k, collection_count)
     )
 
     retrieved_chunks = []
-
     if not results["documents"] or not results["documents"][0]:
         return retrieved_chunks
 
@@ -255,16 +234,16 @@ def vector_search(query, top_k=20):
 
 
 # ==========================================
-# 10. BM25 KEYWORD SEARCH
+# 9. BM25 KEYWORD SEARCH
 # ==========================================
 
 def bm25_search(query, top_k=20):
     tokenized_query = tokenize(query)
-
     if not tokenized_query:
         return []
 
-    scores = bm25.get_scores(tokenized_query)
+    bm25_inst = _get_bm25()
+    scores = bm25_inst.get_scores(tokenized_query)
 
     ranked_indices = sorted(
         range(len(scores)),
@@ -272,13 +251,14 @@ def bm25_search(query, top_k=20):
         reverse=True
     )
 
+    chunks_list = _get_chunks()
     retrieved_chunks = []
 
     for index in ranked_indices:
         if scores[index] <= 0:
             continue
 
-        item = chunks[index]
+        item = chunks_list[index]
         chunk_id = str(item.get("id") if item.get("id") is not None else index)
 
         retrieved_chunks.append({
@@ -359,36 +339,46 @@ def rerank_results(
     top_k=5,
     verbose=False
 ):
-    if verbose:
-        print("\nReranking retrieved passages...", flush=True)
-
     if not candidates:
         return []
 
-    pairs = [
-        (question, candidate["text"])
-        for candidate in candidates
-    ]
+    reranker_inst = _get_reranker()
+    if reranker_inst is not None:
+        if verbose:
+            print(
+                "\nReranking retrieved passages with CrossEncoder...",
+                flush=True
+            )
 
-    scores = reranker.predict(
-        pairs,
-        batch_size=32,
-        show_progress_bar=False
-    )
+        pairs = [
+            (question, candidate["text"])
+            for candidate in candidates
+        ]
 
-    reranked_results = []
+        scores = reranker_inst.predict(
+            pairs,
+            batch_size=32,
+            show_progress_bar=False
+        )
 
-    for candidate, score in zip(candidates, scores):
-        item = candidate.copy()
-        item["rerank_score"] = float(score)
-        reranked_results.append(item)
+        reranked_results = []
 
-    reranked_results.sort(
-        key=lambda item: item["rerank_score"],
-        reverse=True
-    )
+        for candidate, score in zip(candidates, scores):
+            item = candidate.copy()
+            item["rerank_score"] = float(score)
+            reranked_results.append(item)
 
-    return reranked_results[:top_k]
+        reranked_results.sort(
+            key=lambda item: item["rerank_score"],
+            reverse=True
+        )
+
+        return reranked_results[:top_k]
+
+    # High-efficiency RRF ranking (saves 250MB RAM on free servers)
+    for candidate in candidates:
+        candidate["rerank_score"] = candidate.get("rrf_score", 0.0)
+    return candidates[:top_k]
 
 
 # ==========================================

@@ -40,9 +40,11 @@ from .memory.session_manager import session_manager
 from .audio.vad import vad_processor
 from .audio.stt import stt_engine, detect_language_from_text
 from .audio.tts import tts_engine
+from .auth import extract_uid_from_request, resolve_user_farm
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ragul_api")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -56,6 +58,7 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Note: Supabase PostgreSQL pool could not be initialized at startup: {e}")
     yield
     await supabase_db.close()
+
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -71,6 +74,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 # =========================================================================
 # ROOT & SERVICE DISCOVERY
@@ -107,9 +111,11 @@ async def root():
         }
     }
 
+
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     return Response(status_code=204)
+
 
 # =========================================================================
 # DATA SCHEMAS
@@ -122,10 +128,14 @@ class ChatRequest(BaseModel):
     session_id: Optional[str] = None
     language: Optional[str] = "auto"
     farm_id: Optional[str] = None
+    uid: Optional[str] = None
+    user_id: Optional[str] = None
     return_audio_base64: Optional[bool] = False
+
 
 class ChatResponse(BaseModel):
     status: str = "success"
+    authenticated: bool = True
     session_id: str
     user_text: str
     response: str
@@ -135,11 +145,17 @@ class ChatResponse(BaseModel):
     proof_images: Optional[List[Dict[str, Any]]] = None
     detected_language: str
     stt_confidence: Optional[float] = None
+    uid: Optional[str] = None
+    farm_id: Optional[str] = None
+    farm_name: Optional[str] = None
+    user_name: Optional[str] = None
+
 
 class TTSRequest(BaseModel):
     text: str
     language: Optional[str] = "en"
     return_base64: Optional[bool] = False
+
 
 # =========================================================================
 # TELEMETRY & HEALTH
@@ -157,6 +173,7 @@ async def health_check():
         "stt_loaded": stt_engine.model is not None,
         "tts_engine": settings.TTS_ENGINE
     }
+
 
 @app.get("/api/media/image")
 async def get_media_image(path: str = Query(...)):
@@ -181,7 +198,6 @@ async def get_media_image(path: str = Query(...)):
                     }
                 )
 
-            # Fallback: check candidate storage prefixes for the exact image filename
             filename = clean_path.split("/")[-1]
             candidate_prefixes = [
                 "098b67ef-059a-4c2d-965a-06399e5a1bdf/images",
@@ -212,6 +228,7 @@ async def get_media_image(path: str = Query(...)):
         logger.error(f"[Media] Error proxying image: {e}")
         raise HTTPException(status_code=404, detail="Could not retrieve camera image")
 
+
 @app.get("/api/farm/overview")
 async def get_farm_overview_endpoint(farm_id: Optional[str] = Query(None)):
     try:
@@ -230,6 +247,7 @@ async def get_farm_overview_endpoint(farm_id: Optional[str] = Query(None)):
             "error": "Database currently offline or paused"
         }
 
+
 @app.get("/api/farm/activities")
 @app.get("/api/activities")
 async def get_farm_activities(
@@ -241,7 +259,7 @@ async def get_farm_activities(
 ):
     try:
         query = """
-            SELECT 
+            SELECT
                 activity_id, farm_id, camera_id, cattle_id, worker_id,
                 activity_type, detection_date, start_time, end_time,
                 activity_duration, confidence_score, description,
@@ -266,7 +284,7 @@ async def get_farm_activities(
 
         query += f" ORDER BY start_time DESC LIMIT {limit};"
         rows = await supabase_db.fetch_all(query, *params)
-        
+
         result = []
         for r in rows:
             d = dict(r)
@@ -278,6 +296,7 @@ async def get_farm_activities(
         logger.error(f"[API] Error fetching farm activities: {e}")
         return []
 
+
 @app.get("/api/farm/cameras")
 async def get_farm_cameras_endpoint(farm_id: Optional[str] = Query(None)):
     try:
@@ -285,6 +304,7 @@ async def get_farm_cameras_endpoint(farm_id: Optional[str] = Query(None)):
     except Exception as e:
         logger.error(f"[API] Error in get_farm_cameras: {e}")
         return {"cameras": [], "total_cameras": 0, "active_cameras": 0}
+
 
 @app.get("/api/cows/{cow_id}")
 async def get_cow_detail(cow_id: str, farm_id: Optional[str] = Query(None)):
@@ -294,6 +314,7 @@ async def get_cow_detail(cow_id: str, farm_id: Optional[str] = Query(None)):
     except Exception as e:
         logger.error(f"[API] Error getting cow detail for {cow_id}: {e}")
         return {"cattle_id": cow_id, "activities": []}
+
 
 @app.get("/api/farm/analytics")
 async def get_farm_analytics_endpoint(farm_id: Optional[str] = Query(None)):
@@ -323,6 +344,7 @@ async def get_farm_analytics_endpoint(farm_id: Optional[str] = Query(None)):
                 "cattle_details": []
             }
         }
+
 
 # =========================================================================
 # OUTPUT TEXT-TO-SPEECH (TTS) AUDIO PIPELINE & HTTP LINKS
@@ -355,6 +377,7 @@ async def get_tts_audio_stream(
         }
     )
 
+
 @app.post("/api/tts")
 async def post_tts_audio(request: TTSRequest):
     """
@@ -381,6 +404,7 @@ async def post_tts_audio(request: TTSRequest):
         }
     )
 
+
 # =========================================================================
 # CHATBOT API ENDPOINTS (VOICE IN -> TEXT -> LLM -> TTS OUT)
 # =========================================================================
@@ -389,12 +413,12 @@ async def post_tts_audio(request: TTSRequest):
 async def chat_endpoint(http_req: Request, request: ChatRequest):
     """
     Main Chatbot Text & Base64 Audio API endpoint.
-    - If 'audio_base64' is provided: Converts speech to text using faster-whisper, then queries LLM.
-    - If 'message' is provided: Directly queries LLM.
-    - Automatically returns:
-        1. 'response': Full assistant text response.
-        2. 'audio_url': Direct streaming HTTP link to play synthesized audio.
-        3. 'audio_base64': Optional inline base64 MP3 audio (if return_audio_base64=True).
+- If 'audio_base64' is provided: Converts speech to text using faster-whisper, then queries LLM.
+- If 'message' is provided: Directly queries LLM.
+- Automatically returns:
+  1. 'response': Full assistant text response.
+  2. 'audio_url': Direct streaming HTTP link to play synthesized audio.
+  3. 'audio_base64': Optional inline base64 MP3 audio (if return_audio_base64=True).
     """
     user_text = ""
     stt_conf = None
@@ -428,10 +452,18 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
             detail="Either 'message' (text) or 'audio_base64' (audio data) must be provided."
         )
 
+    extracted_uid = extract_uid_from_request(http_req, explicit_uid=request.uid, explicit_user_id=request.user_id)
+    auth_ctx = await resolve_user_farm(uid=extracted_uid, explicit_farm_id=request.farm_id)
+    if auth_ctx.get("error"):
+        raise HTTPException(status_code=401, detail=auth_ctx["error"])
+
+    effective_farm_id = auth_ctx.get("farm_id") or request.farm_id
+    user_name = auth_ctx.get("user_name")
+    is_authenticated = auth_ctx.get("authenticated", False)
+
     session_id = await session_manager.get_or_create_session(request.session_id)
     history = await session_manager.get_recent_history(session_id)
 
-    # Save user message with accurate detected language (ta, tanglish, hi, hinglish, en)
     await session_manager.save_message(
         session_id=session_id,
         role="user",
@@ -439,18 +471,28 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
         detected_language=detected_lang
     )
 
-    # Process with custom Agent Router with language context
-    response_text, tool_meta = await tool_router.process_user_message(
-        user_text=user_text,
-        history=history,
-        session_id=session_id,
-        farm_id=request.farm_id,
-        detected_language=detected_lang
-    )
+    try:
+        response_text, tool_meta = await tool_router.process_user_message(
+            user_text=user_text,
+            history=history,
+            session_id=session_id,
+            farm_id=effective_farm_id,
+            detected_language=detected_lang
+        )
+    except Exception as e:
+        logger.error(f"[ChatText] Error processing user message: {e}", exc_info=True)
+        if detected_lang in {"ta", "tamil"}:
+            response_text = "வணக்கம் ஐயா! பண்ணை தகவல்களை பெறுவதில் தற்காலிக தாமதம் ஏற்பட்டுள்ளது. நான் உங்களுக்கு உதவ தயாராக உள்ளேன், உங்கள் கேள்வியை மீண்டும் கேட்கலாம்."
+        elif detected_lang in {"hi", "hindi"}:
+            response_text = "नमस्ते सर! फार्म डेटा प्राप्त करने में थोड़ी देरी हो रही है। मैं आपकी सहायता के लिए तैयार हूँ, कृपया अपना प्रश्न दोबारा पूछें।"
+        elif detected_lang == "tanglish":
+            response_text = "Vanakkam sir! Farm data load aagarathula konjam issue irukku. Naan ungalukku help panna ready-ah irukken, unga question-ah thirumbi kelunga."
+        else:
+            response_text = "Hello! There was a brief delay retrieving the live farm data. I am ready to help, please feel free to ask your question again."
+        tool_meta = None
 
     proof_images = tool_meta.get("proof_images") if tool_meta else None
 
-    # Save assistant response
     await session_manager.save_message(
         session_id=session_id,
         role="assistant",
@@ -460,7 +502,6 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
         detected_language=detected_lang
     )
 
-    # Generate playable TTS Audio HTTP Link & Optional Base64
     clean_speech = tts_engine.clean_text(response_text)
     clean_speech_snippet = clean_speech[:350].strip()
     encoded_query = urllib.parse.quote_plus(clean_speech_snippet)
@@ -474,6 +515,7 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
 
     return ChatResponse(
         status="success",
+        authenticated=is_authenticated,
         session_id=session_id,
         user_text=user_text,
         response=response_text,
@@ -482,8 +524,13 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
         tool_meta=tool_meta if (tool_meta and tool_meta.get("executed")) else None,
         proof_images=proof_images,
         detected_language=detected_lang,
-        stt_confidence=stt_conf
+        stt_confidence=stt_conf,
+        uid=auth_ctx.get("uid"),
+        farm_id=effective_farm_id,
+        farm_name=auth_ctx.get("farm_name"),
+        user_name=user_name
     )
+
 
 @app.post("/api/chat/audio")
 @app.post("/api/chat/voice")
@@ -492,16 +539,18 @@ async def chat_audio_upload_endpoint(
     file: UploadFile = File(..., description="Recorded audio file (.wav, .mp3, .m4a, .aac, .ogg, .webm)"),
     session_id: Optional[str] = Form(None, description="Optional conversation session ID"),
     language: Optional[str] = Form("auto", description="Target language: 'auto' (default: transcribes all languages spoken), or 'ta', 'hi', 'en'"),
-    farm_id: Optional[str] = Form(None, description="Optional target farm UUID"),
+    farm_id: Optional[str] = Form(None, description="Optional target farm ID/UUID"),
+    uid: Optional[str] = Form(None, description="User UID from Supabase Auth"),
+    user_id: Optional[str] = Form(None, description="Alternative alias for User UID"),
     return_audio_base64: Optional[bool] = Form(False, description="Whether to return inline base64 audio")
 ):
     """
     Mobile App Full Voice Pipeline Endpoint (Multipart Form Upload).
-    1. Input STT: Receives audio recording file, transcribes to text with multilingual faster-whisper.
-    2. Reasoning: Executes autonomous database tools and LLM supervisor response.
-    3. Output TTS: Returns complete text response PLUS:
-       - 'audio_url': Direct streaming HTTP URL to play synthesized audio.
-       - 'audio_base64': Optional inline base64 MP3 if return_audio_base64 is true.
+1. Input STT: Receives audio recording file, transcribes to text with multilingual faster-whisper.
+2. Reasoning: Executes autonomous database tools and LLM supervisor response.
+3. Output TTS: Returns complete text response PLUS:
+  - 'audio_url': Direct streaming HTTP URL to play synthesized audio.
+  - 'audio_base64': Optional inline base64 MP3 if return_audio_base64 is true.
     """
     try:
         audio_bytes = await file.read()
@@ -511,7 +560,6 @@ async def chat_audio_upload_endpoint(
     if not audio_bytes or len(audio_bytes) < 32:
         raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
 
-    # 1. Input STT: Transcribe audio to text
     stt_res = await stt_engine.transcribe_file(
         file_bytes=audio_bytes,
         filename=file.filename or "audio.wav",
@@ -530,14 +578,22 @@ async def chat_audio_upload_endpoint(
             "audio_url": None,
             "audio_base64": None,
             "detected_language": detected_lang,
-        "stt_provider": stt_res.get("provider", "local_faster_whisper"),
+            "stt_provider": stt_res.get("provider", "local_faster_whisper"),
             "stt_confidence": confidence,
             "duration": stt_res.get("duration", 0),
             "tool_meta": None,
             "proof_images": None
         }
 
-    # 2. Process with LLM Router
+    extracted_uid = extract_uid_from_request(http_req, explicit_uid=uid, explicit_user_id=user_id)
+    auth_ctx = await resolve_user_farm(uid=extracted_uid, explicit_farm_id=farm_id)
+    if auth_ctx.get("error"):
+        raise HTTPException(status_code=401, detail=auth_ctx["error"])
+
+    effective_farm_id = auth_ctx.get("farm_id") or farm_id
+    user_name = auth_ctx.get("user_name")
+    is_authenticated = auth_ctx.get("authenticated", False)
+
     session_id = await session_manager.get_or_create_session(session_id)
     history = await session_manager.get_recent_history(session_id)
 
@@ -548,13 +604,25 @@ async def chat_audio_upload_endpoint(
         detected_language=detected_lang
     )
 
-    response_text, tool_meta = await tool_router.process_user_message(
-        user_text=transcribed_text,
-        history=history,
-        session_id=session_id,
-        farm_id=farm_id,
-        detected_language=detected_lang
-    )
+    try:
+        response_text, tool_meta = await tool_router.process_user_message(
+            user_text=transcribed_text,
+            history=history,
+            session_id=session_id,
+            farm_id=effective_farm_id,
+            detected_language=detected_lang
+        )
+    except Exception as e:
+        logger.error(f"[ChatAudio] Error processing user message: {e}", exc_info=True)
+        if detected_lang in {"ta", "tamil"}:
+            response_text = "வணக்கம் ஐயா! பண்ணை தகவல்களை பெறுவதில் தற்காலிக தாமதம் ஏற்பட்டுள்ளது. நான் உங்களுக்கு உதவ தயாராக உள்ளேன், உங்கள் கேள்வியை மீண்டும் கேட்கலாம்."
+        elif detected_lang in {"hi", "hindi"}:
+            response_text = "नमस्ते सर! फार्म डेटा प्राप्त करने में थोड़ी देरी हो रही है। मैं आपकी सहायता के लिए तैयार हूँ, कृपया अपना प्रश्न दोबारा पूछें।"
+        elif detected_lang == "tanglish":
+            response_text = "Vanakkam sir! Farm data load aagarathula konjam issue irukku. Naan ungalukku help panna ready-ah irukken, unga question-ah thirumbi kelunga."
+        else:
+            response_text = "Hello! There was a brief delay retrieving the live farm data. I am ready to help, please feel free to ask your question again."
+        tool_meta = None
 
     proof_images = tool_meta.get("proof_images") if tool_meta else None
 
@@ -567,7 +635,6 @@ async def chat_audio_upload_endpoint(
         detected_language=detected_lang
     )
 
-    # 3. Output TTS: Generate direct playable audio URL & optional base64
     clean_speech = tts_engine.clean_text(response_text)
     clean_speech_snippet = clean_speech[:350].strip()
     encoded_query = urllib.parse.quote_plus(clean_speech_snippet)
@@ -581,6 +648,7 @@ async def chat_audio_upload_endpoint(
 
     return {
         "status": "success",
+        "authenticated": is_authenticated,
         "session_id": session_id,
         "transcript": transcribed_text,
         "response": response_text,
@@ -591,8 +659,13 @@ async def chat_audio_upload_endpoint(
         "stt_confidence": confidence,
         "duration": stt_res.get("duration", 0),
         "tool_meta": tool_meta if (tool_meta and tool_meta.get("executed")) else None,
-        "proof_images": proof_images
+        "proof_images": proof_images,
+        "uid": auth_ctx.get("uid"),
+        "farm_id": effective_farm_id,
+        "farm_name": auth_ctx.get("farm_name"),
+        "user_name": user_name
     }
+
 
 # =========================================================================
 # INPUT SPEECH-TO-TEXT (STT) STANDALONE
@@ -617,6 +690,7 @@ async def standalone_stt_endpoint(
         language=language
     )
 
+
 # =========================================================================
 # WEBSOCKET REAL-TIME AUDIO & BARGE-IN INTERRUPT STREAM
 # =========================================================================
@@ -636,7 +710,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             if "bytes" in data and data["bytes"]:
                 chunk = data["bytes"]
                 has_speech, vad_state = vad_processor.process_chunk(chunk)
-                
+
                 if has_speech:
                     audio_buffer.extend(chunk)
                     if vad_state == "speech_start":
@@ -649,12 +723,12 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         speech_bytes = bytes(audio_buffer)
                         audio_buffer.clear()
                         await websocket.send_json({"type": "vad_status", "status": "processing"})
-                        
+
                         stt_result = await stt_engine.transcribe_audio_bytes(speech_bytes)
                         user_text = stt_result.get("text", "").strip()
                         quality = stt_result.get("quality", "low_confidence")
                         confidence = stt_result.get("confidence", 0.0)
-                        
+
                         GHOST_HALLUCINATIONS = {
                             "thank you", "thank you.", "thank you for watching", "subtitles by",
                             "amara.org", "english subtitles", "you", "subscribe", "please subscribe",
@@ -679,7 +753,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                             logger.info(f"[WS] Dropped noise transcript: '{user_text}' (conf: {confidence:.2f}, clean: '{clean_letters}')")
                             await websocket.send_json({"type": "vad_status", "status": "idle"})
                             continue
-                    
+
                     await websocket.send_json({
                         "type": "user_transcript",
                         "text": user_text,
@@ -695,7 +769,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         farm_id=client_farm_id,
                         detected_language=stt_lang
                     )
-                    
+
                     proof_images = tool_meta.get("proof_images") if tool_meta else None
                     clean_snippet = re.sub(r'[*_#`~]', '', response_text)[:300].strip()
                     encoded_q = urllib.parse.quote_plus(clean_snippet)
@@ -709,12 +783,11 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         "tool_meta": tool_meta,
                         "proof_images": proof_images
                     })
-                    
-                    # Synthesize and stream binary speech bytes
+
                     tts_audio = await tts_engine.synthesize_speech(response_text, language=stt_lang)
                     if tts_audio:
                         await websocket.send_bytes(tts_audio)
-                    
+
             elif "text" in data and data["text"]:
                 try:
                     payload = json.loads(data["text"])
