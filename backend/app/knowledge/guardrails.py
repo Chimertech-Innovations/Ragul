@@ -11,7 +11,7 @@ from openai import OpenAI
 # --------------------------------------------------
 
 BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
-load_dotenv(dotenv_path=BACKEND_ENV if BACKEND_ENV.exists() else None, override=True)
+load_dotenv(dotenv_path=BACKEND_ENV if BACKEND_ENV.exists() else None, override=False)
 
 API_KEY = os.getenv("JARVISLABS_API_KEY")
 BASE_URL = os.getenv("LLM_API_BASE")

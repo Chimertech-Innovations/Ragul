@@ -1,9 +1,10 @@
 import os
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from .models import Base
+from .dsn import normalize_asyncpg_dsn
 from ..config import settings
 
-db_url = settings.DATABASE_URL
+db_url = normalize_asyncpg_dsn(settings.DATABASE_URL)
 if db_url.startswith("postgresql://"):
     db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 

@@ -3,32 +3,14 @@ import asyncio
 import logging
 import asyncpg
 from typing import Optional, List, Dict, Any
-from pathlib import Path
-from dotenv import load_dotenv
-
-# Search for .env in current directory, backend/.env, or parent directory
-for env_candidate in [Path.cwd() / ".env", Path.cwd() / "backend" / ".env", Path(__file__).resolve().parent.parent.parent / ".env"]:
-    if env_candidate.exists():
-        load_dotenv(env_candidate)
-        break
-else:
-    load_dotenv()
+from .dsn import normalize_asyncpg_dsn
 
 logger = logging.getLogger("ragul_supabase_client")
 
 def get_clean_database_url() -> str:
-    """
-    Returns an IPv4-compatible PostgreSQL connection string.
-    Supabase's direct endpoint ('db.<project_ref>.supabase.co:5432') resolves strictly to IPv6.
-    Render and standard cloud containers are IPv4-only, causing '[Errno 101] Network is unreachable'.
-    This automatically transforms the URL to Supabase's IPv4 connection pooler.
-    """
-    dsn = os.getenv("DATABASE_URL", "").strip()
-    if "db.gzklovtyqonpmwwdhrpx.supabase.co" in dsn:
-        logger.info("[SupabaseClient] Translating direct IPv6 host to IPv4 Supabase pooler for cloud host compatibility...")
-        dsn = dsn.replace("db.gzklovtyqonpmwwdhrpx.supabase.co", "aws-0-ap-northeast-1.pooler.supabase.com")
-        if "shanjith_intern2026:" in dsn:
-            dsn = dsn.replace("shanjith_intern2026:", "shanjith_intern2026.gzklovtyqonpmwwdhrpx:")
+    dsn = normalize_asyncpg_dsn(os.getenv("DATABASE_URL", ""))
+    if dsn:
+        logger.debug("[SupabaseClient] DATABASE_URL normalized for asyncpg transaction pooling")
     return dsn
 
 class SupabasePoolManager:
@@ -48,7 +30,8 @@ class SupabasePoolManager:
                     min_size=2,
                     max_size=10,
                     timeout=10,
-                    command_timeout=10
+                    command_timeout=10,
+                    statement_cache_size=0,
                 )
                 cls._loop = current_loop
                 logger.info("[SupabaseClient] Connected successfully to Supabase PostgreSQL pool.")
@@ -71,8 +54,9 @@ class SupabasePoolManager:
                     cls._pool = None
                     await asyncio.sleep(0.5)
                 else:
-                    raise e
-        return []
+                    logger.error("[SupabaseClient] fetch_all failed: %s", e, exc_info=True)
+                    raise
+        raise RuntimeError("Supabase query failed")
 
     @classmethod
     async def fetch_one(cls, query: str, *args) -> Optional[Dict[str, Any]]:
@@ -88,8 +72,9 @@ class SupabasePoolManager:
                     cls._pool = None
                     await asyncio.sleep(0.5)
                 else:
-                    raise e
-        return None
+                    logger.error("[SupabaseClient] fetch_one failed: %s", e, exc_info=True)
+                    raise
+        raise RuntimeError("Supabase query failed")
 
     @classmethod
     async def fetch_val(cls, query: str, *args) -> Any:
@@ -104,8 +89,9 @@ class SupabasePoolManager:
                     cls._pool = None
                     await asyncio.sleep(0.5)
                 else:
-                    raise e
-        return None
+                    logger.error("[SupabaseClient] fetch_val failed: %s", e, exc_info=True)
+                    raise
+        raise RuntimeError("Supabase query failed")
 
     @classmethod
     async def execute(cls, query: str, *args) -> str:

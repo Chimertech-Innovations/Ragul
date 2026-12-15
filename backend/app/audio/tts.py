@@ -9,12 +9,15 @@ from ..config import settings
 
 logger = logging.getLogger("ragul_tts")
 
+
 def clean_text_for_tts(text: str) -> str:
-    """Strips markdown asterisks, backticks, URLs, emojis, and code fences so speech is natural."""
+    """Strips markdown asterisks, backticks, URLs, emojis, leaked prompt notes, and code fences."""
     if not text:
         return ""
+    # 0. Remove leaked prompt notes like "(no emoji - remove)"
+    clean = re.sub(r"\(\s*no\s+emoji[^)]*\)", "", text, flags=re.IGNORECASE)
     # 1. Remove code blocks
-    clean = re.sub(r'```[\s\S]*?```', '', text)
+    clean = re.sub(r'```[\s\S]*?```', '', clean)
     # 2. Remove URLs and markdown links
     clean = re.sub(r'\[(.*?)\]\([^)]*\)', r'\1', clean)
     clean = re.sub(r'https?://\S+', '', clean)
@@ -25,6 +28,7 @@ def clean_text_for_tts(text: str) -> str:
     # 5. Clean whitespace
     clean = re.sub(r'\s+', ' ', clean).strip()
     return clean
+
 
 class TTSEngine:
     """
@@ -46,7 +50,6 @@ class TTSEngine:
             if not clean:
                 return None
 
-            # Detect language script
             lang = "en"
             tld = "co.in"
             if language:
@@ -59,7 +62,6 @@ class TTSEngine:
                     lang = "en"
                     tld = "co.in"
 
-            # Auto-detect Tamil or Devanagari Unicode
             if any('\u0B80' <= c <= '\u0BFF' for c in clean):
                 lang = "ta"
                 tld = "com"
@@ -94,5 +96,6 @@ class TTSEngine:
             "audio_base64": b64_audio,
             "has_audio": audio_bytes is not None
         }
+
 
 tts_engine = TTSEngine()

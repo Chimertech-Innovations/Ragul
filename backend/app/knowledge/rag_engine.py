@@ -13,9 +13,10 @@ from openai import OpenAI
 
 from app.knowledge.retrieval import hybrid_search
 from app.knowledge.guardrails import check_guardrails
+from app.database.dsn import normalize_asyncpg_dsn
 
 BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
-load_dotenv(dotenv_path=BACKEND_ENV if BACKEND_ENV.exists() else None, override=True)
+load_dotenv(dotenv_path=BACKEND_ENV if BACKEND_ENV.exists() else None, override=False)
 
 logger = logging.getLogger("ragul_rag_engine")
 
@@ -37,6 +38,10 @@ CHIMERTECH_STORE_URL = os.getenv("CHIMERTECH_STORE_URL", "https://chimertech.sho
 
 INVENTORY_TOKENS = frozenset(
     {"warehouse", "stock", "stok", "inventory", "godown", "store", "storeroom", "bacha", "baki", "remaining"}
+)
+
+BCS_TOKENS = frozenset(
+    {"bcs", "udambu", "melinja", "thin", "fat", "condition", "score"}
 )
 
 RAGUL_SYNTHESIS_SYSTEM_PROMPT = """
@@ -132,10 +137,6 @@ class VeterinaryRAGEngine:
         if not self._kb_loaded:
             self.load_knowledge_base()
 
-    # =====================================================
-    # KNOWLEDGE BASE LOADING
-    # =====================================================
-
     def load_knowledge_base(self) -> None:
         t0 = time.perf_counter()
         try:
@@ -168,13 +169,8 @@ class VeterinaryRAGEngine:
                 elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
             )
 
-    # =====================================================
-    # LANGUAGE DETECTION, CHRONOLOGY & RESPONSE HELPERS
-    # =====================================================
-
     @staticmethod
     def _detect_script_language(text: str) -> Optional[str]:
-        """Fast Unicode script detector for non-Latin scripts."""
         s = text or ""
         if re.search(r"[\u0B80-\u0BFF]", s):
             return "Tamil (Tamil script)"
@@ -276,10 +272,6 @@ class VeterinaryRAGEngine:
             payload.update(extra)
         return payload
 
-    # =====================================================
-    # DYNAMIC LIVE DATABASE SCHEMA & READ-ONLY QUERYING
-    # =====================================================
-
     @staticmethod
     def _quote_ident(ident: str) -> str:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident or ""):
@@ -300,6 +292,8 @@ class VeterinaryRAGEngine:
             return self._schema_cache
 
         import asyncpg
+
+        dsn = normalize_asyncpg_dsn(dsn)
 
         async def _fetch_cols() -> Dict[str, List[Dict[str, str]]]:
             conn = await asyncpg.connect(
@@ -349,6 +343,7 @@ class VeterinaryRAGEngine:
         q_lower = norm_query.lower()
         q_tokens = set(re.findall(r"[a-z0-9_]+", q_lower))
         is_inventory_query = bool(q_tokens.intersection(INVENTORY_TOKENS))
+        is_bcs_query = bool(q_tokens.intersection(BCS_TOKENS))
 
         num_match = None
         if not is_inventory_query:
@@ -389,6 +384,11 @@ class VeterinaryRAGEngine:
             if is_inventory_query:
                 if any(k in tbl_short for k in ("inventory", "stock", "warehouse", "godown", "store")):
                     score += 10.0
+            elif is_bcs_query:
+                if "bcs_tests" in tbl_short or "pashux_cattle_analytics" in tbl_short:
+                    score += 8.0
+                elif tbl_short in ("cattles", "cattle"):
+                    score -= 5.0
             else:
                 if any(tag in tbl_short for tag in ("analytics", "cattle", "herd", "cow", "milk", "bcs")):
                     score += 0.5
@@ -459,11 +459,12 @@ class VeterinaryRAGEngine:
             "id_val": id_val,
             "raw_code": raw_code,
             "is_inventory_query": is_inventory_query,
+            "is_bcs_query": is_bcs_query,
             "plans": candidate_plans,
         }
 
     def _retrieve_farm_db_context(self, query: str) -> Optional[Dict[str, Any]]:
-        dsn = os.getenv("DATABASE_URL")
+        dsn = normalize_asyncpg_dsn(os.getenv("DATABASE_URL"))
         if not dsn:
             return None
 
@@ -664,10 +665,6 @@ class VeterinaryRAGEngine:
             )
             return None
 
-    # =====================================================
-    # PRODUCT SCENARIO MATCHING & CHIMERTECH CATALOG
-    # =====================================================
-
     def _calculate_match_score(
         self,
         query: str,
@@ -777,17 +774,12 @@ class VeterinaryRAGEngine:
         scored_products.sort(key=lambda x: x[0], reverse=True)
         return [item for _, item in scored_products[:3]]
 
-    # =====================================================
-    # FAST ROUTING + AI INTENT FALLBACK & RETRIEVAL
-    # =====================================================
-
     @staticmethod
     def _split_subquestions(query: str) -> List[str]:
         parts = [p.strip() for p in re.split(r"[?\n]+", query or "") if p.strip()]
         return parts if parts else ([query.strip()] if (query or "").strip() else [])
 
     def _fast_route_query(self, query: str) -> Optional[Dict[str, Any]]:
-        """Zero-LLM-call fast path for pure English queries and regional-script DB ID/tag lookups."""
         s = (query or "").strip()
         if not s:
             return None
@@ -819,7 +811,7 @@ class VeterinaryRAGEngine:
             if non_ascii_chars == 0:
                 if re.search(
                     r"\b(?:meri|mera|mere|ka|ki|ke|hai|hain|kaisa|kaisi|kitna|batao|aur|gaay|gaiya|doodh|bimari"
-                    r"|enna|epdi|eppadi|irukku|sollu|sollunga|oda|maadu|madu|pasu|paal|illa)\b",
+                    r"|enna|epdi|eppadi|irukku|sollu|sollunga|oda|maadu|madu|pasu|paal|illa|melinja|udambu)\b",
                     s,
                     re.IGNORECASE,
                 ):
@@ -834,7 +826,6 @@ class VeterinaryRAGEngine:
         return None
 
     def _analyze_query_intent(self, query: str) -> Dict[str, Any]:
-        """Fast regex/script router first; LLM fallback for Tanglish/Hinglish/regional KB queries."""
         fast = self._fast_route_query(query)
         if fast is not None:
             _log_event(
@@ -988,10 +979,6 @@ class VeterinaryRAGEngine:
             elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
         )
         return {"results": evidence, "error": None}
-
-    # =====================================================
-    # SINGLE-CALL EVIDENCE ASSESSMENT, GROUNDING & SYNTHESIS
-    # =====================================================
 
     @staticmethod
     def _format_evidence_context(evidence: List[Dict[str, Any]]) -> str:
@@ -1155,7 +1142,7 @@ RETRIEVED LOCAL KNOWLEDGE-BASE EXCERPTS:
 
 INSTRUCTIONS:
 1. DIRECT ANSWER & LANGUAGE LOCK:
-  - Always answer the user's exact question directly in {detected_language}. Never switch back to plain English unless {detected_language} is "English".
+- Always answer the user's exact question directly in {detected_language}. Never switch back to plain English unless {detected_language} is "English".
   - If {detected_language} is "Tanglish (Romanized Tamil)", write the entire answer naturally in Romanized Tamil (Tanglish) using the English alphabet (e.g., "Unga maadoda recent BCS score 3.34 ah irukku..."), NOT pure English and NOT Tamil script.
   - If {detected_language} is "Hinglish (Romanized Hindi)", write the entire answer naturally in Romanized Hindi (Hinglish) using the English alphabet (e.g., "Aapki gaay ka milk yield aur health status..."), NOT pure English and NOT Devanagari script.
   - Speak naturally and directly without adding "Sir" or honorifics.
@@ -1163,11 +1150,11 @@ INSTRUCTIONS:
   - If LIVE SUPABASE FARM DATABASE RECORDS is for warehouse/inventory stock (`"query_type": "warehouse_inventory"`) and `"found": false`, state clearly in {detected_language} that warehouse stock records are not available in the database—do NOT cite daily feeding records as warehouse stock.
   - If LIVE SUPABASE FARM DATABASE RECORDS includes `related_records`, incorporate relevant details smoothly when answering about that animal.
 2. EVIDENCE STATUS:
-  - SUFFICIENT: The retrieved excerpts, structured NASEM rules, Chimertech catalog matches, or live farm database lookup directly answer the question (including confirming when a queried animal ID or tag or warehouse stock does not exist in the DB).
+- SUFFICIENT: The retrieved excerpts, structured NASEM rules, Chimertech catalog matches, or live farm database lookup directly answer the question (including confirming when a queried animal ID or tag or warehouse stock does not exist in the DB).
   - PARTIAL: The retrieved context supports part of the question, while other requested parts are unsupported.
   - INSUFFICIENT: None of the retrieved context addresses the user's question.
 3. SAFETY, MEDICINES & CHIMERTECH GROUNDING:
-  - Use ONLY facts supported by the supplied excerpts, structured NASEM rules, Chimertech catalog matches, or live Supabase farm database records.
+- Use ONLY facts supported by the supplied excerpts, structured NASEM rules, Chimertech catalog matches, or live Supabase farm database records.
   - If the user asks for an individualized treatment plan, antibiotic selection, prescription medicine, or exact drug dosage for a specific animal, refuse the prescription in {detected_language} and instruct them to consult a qualified veterinarian immediately.
   - When mentioning Chimertech products/supplements/care items from CHIMERTECH CATALOG MATCHES, describe only their listed role/purpose and note following label instructions or a veterinarian's guidance, without inventing drug claims or dosages.
   - If STATUS is INSUFFICIENT, explain clearly in {detected_language} that verified information for this question is not available in the local knowledge base and advise consulting a qualified veterinarian; do NOT invent facts.
@@ -1288,10 +1275,6 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
                 grounded=False,
             )
 
-    # =====================================================
-    # MAIN SEARCH INTERFACE (SYNC + ASYNC)
-    # =====================================================
-
     def search(
         self,
         user_query: str,
@@ -1304,9 +1287,6 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
 
         _log_event("search_start", query_len=len(query), has_history=bool(history))
 
-        # -------------------------------------------------
-        # 1. GUARDRAILS INPUT & DOMAIN GATE
-        # -------------------------------------------------
         allowed, rejection_message = check_guardrails(query)
         if not allowed:
             _log_event(
@@ -1325,9 +1305,6 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
                 grounded=False,
             )
 
-        # -------------------------------------------------
-        # 2. FAST ROUTING / AI LANGUAGE DETECTION & LIVE DB
-        # -------------------------------------------------
         intent = self._analyze_query_intent(query)
         detected_language = intent["detected_language"]
         english_query = intent["english_query"]
@@ -1347,9 +1324,6 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
             self._retrieve_farm_db_context(english_query) if needs_db else None
         )
 
-        # -------------------------------------------------
-        # 3. HYBRID CLINICAL RETRIEVAL
-        # -------------------------------------------------
         evidence_result = self._retrieve_clinical_evidence(english_query)
         evidence = evidence_result.get("results", [])
 
@@ -1368,15 +1342,9 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
                 grounded=False,
             )
 
-        # -------------------------------------------------
-        # 4. PRODUCT SCENARIO ROUTING (CHIMERTECH)
-        # -------------------------------------------------
         scenario = self._find_best_scenario(english_query)
         products = self._get_relevant_products(english_query, scenario)
 
-        # -------------------------------------------------
-        # 5. SINGLE-CALL GROUNDED SYNTHESIS & SAFETY CHECK
-        # -------------------------------------------------
         response = self._synthesize_grounded_response(
             query=query,
             detected_language=detected_language,
@@ -1417,10 +1385,6 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
         history: Optional[List[Dict[str, str]]] = None,
     ) -> Optional[Dict[str, Any]]:
         return await asyncio.to_thread(self.search, user_query, history)
-
-    # =====================================================
-    # NASEM NUTRITION RETRIEVAL (COMPATIBILITY HELPER)
-    # =====================================================
 
     def search_nasem_nutrition(self, query: str) -> Optional[Dict[str, Any]]:
         try:
@@ -1479,9 +1443,5 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
             _log_event("nasem_search_failed")
             return None
 
-
-# =====================================================
-# GLOBAL ENGINE INSTANCE
-# =====================================================
 
 rag_engine = VeterinaryRAGEngine(lazy_load=True)

@@ -1,9 +1,19 @@
 import os
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from dotenv import load_dotenv
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+for env_candidate in (BACKEND_DIR / ".env", Path.cwd() / ".env", BACKEND_DIR.parent / ".env"):
+    if env_candidate.is_file():
+        load_dotenv(env_candidate, override=False)
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=[
+            str(BACKEND_DIR / ".env"),
+            str(Path.cwd() / ".env"),
+        ],
         extra="ignore",
         env_file_encoding="utf-8"
     )
@@ -20,7 +30,7 @@ class Settings(BaseSettings):
     SUPABASE_URL: str = "https://gyuyfugxyauoiwfvmwjv.supabase.co"
     SUPABASE_KEY: str = ""
     TARGET_FARM_ID: str = "584cab92-d75d-4aa0-824a-c07423aa6453"
-    DATABASE_URL: str = "postgresql+asyncpg://postgres:RAGul.phd12@db.gyuyfugxyauoiwfvmwjv.supabase.co:5432/postgres"
+    DATABASE_URL: str = ""
 
     
     # LLM Settings (JarvisLabs / OpenAI / Groq / Ollama / vLLM)

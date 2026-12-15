@@ -46,16 +46,37 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ragul_api")
 
 
+async def _has_public_table(table_name: str) -> bool:
+    row = await supabase_db.fetch_one(
+        """
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = $1
+        LIMIT 1
+        """,
+        table_name,
+    )
+    return bool(row)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Initializing RAGUL Supabase PostgreSQL Connection Pool...")
     try:
-        pool = await supabase_db.get_pool()
+        await supabase_db.get_pool()
         f_count = await supabase_db.fetch_val("SELECT count(*) FROM public.farms") or 0
-        a_count = await supabase_db.fetch_val("SELECT count(*) FROM public.farm_activities") or 0
-        logger.info(f"Connected to Supabase PostgreSQL: {f_count} farms, {a_count} live AI activities ready.")
-    except Exception as e:
-        logger.warning(f"Note: Supabase PostgreSQL pool could not be initialized at startup: {e}")
+        c_count = await supabase_db.fetch_val("SELECT count(*) FROM public.cattles") or 0
+        table_count = await supabase_db.fetch_val(
+            "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = 'public'"
+        )
+        logger.info(
+            "Connected to Supabase PostgreSQL: %s farms, %s cattle, %s public tables.",
+            f_count,
+            c_count,
+            table_count,
+        )
+    except Exception:
+        logger.exception("Supabase PostgreSQL initialization or public schema query failed")
     yield
     await supabase_db.close()
 
@@ -258,6 +279,9 @@ async def get_farm_activities(
     limit: int = Query(25, ge=1, le=100)
 ):
     try:
+        if not await _has_public_table("farm_activities"):
+            return []
+
         query = """
             SELECT
                 activity_id, farm_id, camera_id, cattle_id, worker_id,
@@ -268,10 +292,10 @@ async def get_farm_activities(
             FROM public.farm_activities
             WHERE 1=1
         """
-        params = []
+        params: List[Any] = []
         if farm_id and farm_id != "all":
             params.append(farm_id)
-            query += f" AND farm_id = ${len(params)}::uuid"
+            query += f" AND farm_id::text = ${len(params)}"
         if activity_type and activity_type != "all":
             params.append(activity_type)
             query += f" AND activity_type = ${len(params)}"
@@ -754,39 +778,39 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                             await websocket.send_json({"type": "vad_status", "status": "idle"})
                             continue
 
-                    await websocket.send_json({
-                        "type": "user_transcript",
-                        "text": user_text,
-                        "language": stt_result.get("language", "auto")
-                    })
+                        await websocket.send_json({
+                            "type": "user_transcript",
+                            "text": user_text,
+                            "language": stt_result.get("language", "auto")
+                        })
 
-                    history = await session_manager.get_recent_history(session_id)
-                    stt_lang = stt_result.get("language", "auto")
-                    response_text, tool_meta = await tool_router.process_user_message(
-                        user_text=user_text,
-                        history=history,
-                        session_id=session_id,
-                        farm_id=client_farm_id,
-                        detected_language=stt_lang
-                    )
+                        history = await session_manager.get_recent_history(session_id)
+                        stt_lang = stt_result.get("language", "auto")
+                        response_text, tool_meta = await tool_router.process_user_message(
+                            user_text=user_text,
+                            history=history,
+                            session_id=session_id,
+                            farm_id=client_farm_id,
+                            detected_language=stt_lang
+                        )
 
-                    proof_images = tool_meta.get("proof_images") if tool_meta else None
-                    clean_snippet = re.sub(r'[*_#`~]', '', response_text)[:300].strip()
-                    encoded_q = urllib.parse.quote_plus(clean_snippet)
-                    audio_link = f"/api/tts?text={encoded_q}&language={stt_lang}"
+                        proof_images = tool_meta.get("proof_images") if tool_meta else None
+                        clean_snippet = re.sub(r'[*_#`~]', '', response_text)[:300].strip()
+                        encoded_q = urllib.parse.quote_plus(clean_snippet)
+                        audio_link = f"/api/tts?text={encoded_q}&language={stt_lang}"
 
-                    await websocket.send_json({
-                        "type": "agent_response",
-                        "user_text": user_text,
-                        "response_text": response_text,
-                        "audio_url": audio_link,
-                        "tool_meta": tool_meta,
-                        "proof_images": proof_images
-                    })
+                        await websocket.send_json({
+                            "type": "agent_response",
+                            "user_text": user_text,
+                            "response_text": response_text,
+                            "audio_url": audio_link,
+                            "tool_meta": tool_meta,
+                            "proof_images": proof_images
+                        })
 
-                    tts_audio = await tts_engine.synthesize_speech(response_text, language=stt_lang)
-                    if tts_audio:
-                        await websocket.send_bytes(tts_audio)
+                        tts_audio = await tts_engine.synthesize_speech(response_text, language=stt_lang)
+                        if tts_audio:
+                            await websocket.send_bytes(tts_audio)
 
             elif "text" in data and data["text"]:
                 try:

@@ -6,12 +6,16 @@ import re
 from typing import Dict, Any, Tuple, Optional, List
 from .client import llm_client
 from .prompts import build_agent_messages, MAIN_SYSTEM_PROMPT, SECOND_PASS_SYNTHESIS_PROMPT
-from ..tools.farm_tools import FARM_TOOLS, OPENAI_TOOLS
+from ..tools.farm_tools import FARM_TOOLS, OPENAI_TOOLS, get_recent_bcs_records
 from ..database.supabase_client import supabase_db
 from ..knowledge.rag_engine import rag_engine
 
 logger = logging.getLogger("ragul_agent_router")
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+_LEAKED_NOTE_RE = re.compile(r"\(\s*no\s+emoji[^)]*\)", flags=re.IGNORECASE)
+_CATTLE_TAG_RE = re.compile(r"\b(?:cow|cattle|tag)?\s*#?\s*(COW\d+|\d{2,6})\b", flags=re.IGNORECASE)
+_BCS_QUERY_RE = re.compile(r"\b(bcs|body\s*condition|melinja|melinju|udambu|thin|lean)\b", flags=re.IGNORECASE)
 
 INVENTORY_KEYWORDS = (
     "warehouse",
@@ -28,59 +32,16 @@ INVENTORY_KEYWORDS = (
     "storeroom",
 )
 
-COMPLIANCE_KEYWORDS = (
-    "compliance",
-    "audit",
-    "welfare",
-    "dairynz",
-    "nz-bcs",
-    "withholding",
-)
-
-
-def _resolve_target_farm_id(farm_id: Optional[str] = None) -> Optional[str]:
-    """Uses the explicit farm_id if provided; otherwise reads TARGET_FARM_ID from the environment."""
-    if farm_id and str(farm_id).strip() and str(farm_id).strip().lower() not in {"none", "null", "undefined", "unauthenticated"}:
-        return str(farm_id).strip()
-    env_farm = os.getenv("TARGET_FARM_ID", "").strip()
-    if env_farm and env_farm.lower() not in {"none", "null", "undefined", "unauthenticated"}:
-        return env_farm
-    return None
-
 
 def _is_inventory_query(lower_text: str) -> bool:
     """Returns True when the user is asking about warehouse/inventory stock levels rather than manger CCTV feeding."""
     return any(kw in lower_text for kw in INVENTORY_KEYWORDS)
 
 
-def _is_compliance_query(lower_text: str) -> bool:
-    """Returns True when the user asks about NZ/AUS welfare compliance, BCS audit, or milk withholding."""
-    return any(kw in lower_text for kw in COMPLIANCE_KEYWORDS)
-
-
-def _is_sh09_low_bcs_deduction_query(lower_text: str) -> bool:
-    """Returns True when the user asks about low BCS / thin cow ration with MooPoshaq or inventory deduction."""
-    has_bcs = bool(re.search(r"\b(bcs|body\s+condition|thin|underweight|low\s+condition)\b", lower_text))
-    has_feed_or_deduct = bool(
-        re.search(r"\b(mooposhaq|deduct|inventory|stock|feed|ration|increase|improve|recommend|restock)\b", lower_text)
-    )
-    return has_bcs and has_feed_or_deduct
-
-
-def _extract_cow_id(text: str) -> Optional[str]:
-    """Extracts a cattle tag/ID such as '1004', 'COW001', or 'COW1004' from user text."""
-    cow_match = re.search(r"\b(?:cow|cattle)?\s*#?\s*(\d{2,6}|COW\d+)\b", text, flags=re.IGNORECASE)
-    if cow_match:
-        return cow_match.group(1)
-    return None
-
-
-def _extract_deduction_kg(lower_text: str, default_kg: float = 2.0) -> float:
-    """Extracts an explicit kg quantity (e.g. '2.5 kg') or returns default_kg."""
-    kg_match = re.search(r"(\d+(?:\.\d+)?)\s*kg\b", lower_text)
-    if kg_match:
-        return float(kg_match.group(1))
-    return default_kg
+def _extract_cattle_tag(text: str) -> Optional[str]:
+    """Extracts a specific numeric tag (e.g. 1004, 1012) or prefixed cow ID (e.g. COW1004)."""
+    match = _CATTLE_TAG_RE.search(text or "")
+    return match.group(1) if match else None
 
 
 class AgentRouter:
@@ -100,12 +61,13 @@ class AgentRouter:
         return cleaned
 
     def _clean_spoken_output(self, text: str) -> str:
-        """Cleans internal artifacts and HTML but PRESERVES bold (**), bullet points (•), charts, and line breaks for readability."""
+        """Cleans internal artifacts, leaked prompt notes, and HTML while preserving bold, bullets, charts, and line breaks."""
         if not text:
             return "Sir, your farm operations are running normally."
 
-        chart_blocks = []
+        text = _LEAKED_NOTE_RE.sub("", text)
 
+        chart_blocks = []
         def save_chart_block(m):
             b_txt = m.group(0)
             if any(k in b_txt.lower() for k in ["```chart", "```json:chart", "```mermaid"]):
@@ -176,13 +138,17 @@ class AgentRouter:
             from ..audio.stt import detect_language_from_text
             lang = detect_language_from_text(user_text)
 
-        farm_id = _resolve_target_farm_id(farm_id)
         logger.info(f"[AgentRouter] User Input: '{user_text}' | Farm: {farm_id} | Language: '{lang}'")
+
+        # Resolve farm_id dynamically from env if not provided; never hardcode an arbitrary farm UUID
+        if not farm_id or not str(farm_id).strip() or str(farm_id).strip().lower() in {"none", "null", "undefined", "unauthenticated"}:
+            env_farm = os.getenv("TARGET_FARM_ID", "").strip()
+            farm_id = env_farm if env_farm else None
 
         if self._is_greeting_or_introduction(user_text):
             logger.info(f"[AgentRouter] User sent greeting: '{user_text}'. Responding with agent introduction.")
             greeting_text = self._generate_greeting_response(user_text)
-            return greeting_text, {"executed": False, "tool": None}
+            return greeting_text, {"executed": False, "tool": None, "language": lang}
 
         lower_u = user_text.lower()
 
@@ -204,29 +170,8 @@ class AgentRouter:
         if is_security_or_cross_farm_query or is_user_query:
             logger.info("[SecurityGuard] Enforcing multi-tenant isolation and user data privacy.")
             security_resp = await self._generate_security_privacy_response(user_text, farm_id)
-            return security_resp, {"executed": True, "tool": "farm_security_and_privacy"}
+            return security_resp, {"executed": True, "tool": "farm_security_and_privacy", "language": lang}
 
-        # SH-09 FAST-PATH FOR LOW-BCS MOOPOSHAQ RECOMMENDATION & ATOMIC INVENTORY DEDUCTION
-        if _is_sh09_low_bcs_deduction_query(lower_u):
-            cow_id = _extract_cow_id(user_text)
-            deduct_spec = FARM_TOOLS.get("deduct_mooposhaq_for_low_bcs")
-            if cow_id and deduct_spec:
-                deduct_kg = _extract_deduction_kg(lower_u, default_kg=2.0)
-                logger.info(f"[SH-09] Triggering deduct_mooposhaq_for_low_bcs for cow={cow_id}, kg={deduct_kg}, farm={farm_id}")
-                tool_result = await deduct_spec["function"](
-                    cattle_id=cow_id,
-                    deduction_kg=deduct_kg,
-                    farm_id=farm_id,
-                )
-                direct_summary = self._fallback_tool_summary("deduct_mooposhaq_for_low_bcs", tool_result, user_text, lang=lang)
-                return direct_summary, {
-                    "executed": True,
-                    "tool": "deduct_mooposhaq_for_low_bcs",
-                    "arguments": {"cattle_id": cow_id, "deduction_kg": deduct_kg, "farm_id": farm_id},
-                    "result": tool_result,
-                }
-
-        # FAST-PATH FOR FARM STATUS / OVERVIEW QUERIES
         status_triggers = [
             "today status", "today's status", "what is today status", "what's today status",
             "what is today's status", "what today status", "today farm status", "status today",
@@ -258,12 +203,12 @@ class AgentRouter:
                 return direct_summary, {
                     "executed": True,
                     "tool": "get_farm_overview",
+                    "language": lang,
                     "result": tool_result,
                     "proof_images": ret_proofs,
                     "is_status_query": True
                 }
 
-        # FAST-PATH FOR CCTV PROOF / IMAGE QUERIES
         is_image_proof_req = any(w in lower_u for w in ["proof", "image", "photo", "pic", "picture", "snapshot", "evidence", "படம்", "ஆதாரம்", "புகைப்படம்", "तस्वीर", "सबूत"])
         if is_image_proof_req:
             logger.info(f"[FastPath] Immediate CCTV Proof Query dispatched for '{user_text}'")
@@ -289,6 +234,7 @@ class AgentRouter:
                 return direct_summary, {
                     "executed": True,
                     "tool": "get_cctv_proof_and_images",
+                    "language": lang,
                     "result": tool_result,
                     "proof_images": tool_result.get("proof_images", [])
                 }
@@ -340,6 +286,18 @@ class AgentRouter:
             tool_spec = FARM_TOOLS.get(tool_name)
             if tool_spec:
                 clean_args = self._sanitize_tool_args(tool_spec, raw_args, farm_id=farm_id)
+                if "cattle_id" in tool_spec.get("parameters", {}).get("properties", {}) and not clean_args.get("cattle_id"):
+                    extracted_tag = _extract_cattle_tag(user_text)
+                    if extracted_tag:
+                        clean_args["cattle_id"] = extracted_tag
+
+                # Q20 routing: if general/Tanglish BCS query has no specific cow tag and router targeted
+                # get_cattle_profile without a cattle_id, switch to get_recent_bcs_records
+                if tool_name == "get_cattle_profile" and _BCS_QUERY_RE.search(user_text) and not clean_args.get("cattle_id"):
+                    tool_name = "get_recent_bcs_records"
+                    tool_spec = FARM_TOOLS.get("get_recent_bcs_records")
+                    clean_args = {"farm_id": farm_id} if farm_id else {}
+
                 if tool_name == "veterinary_and_products_rag" and not clean_args.get("query"):
                     clean_args["query"] = user_text
 
@@ -352,7 +310,10 @@ class AgentRouter:
                         clean_args["target_date"] = "yesterday"
 
                 try:
-                    tool_result = await tool_spec["function"](**clean_args)
+                    if tool_name == "get_recent_bcs_records" and not tool_spec:
+                        tool_result = await get_recent_bcs_records(**clean_args)
+                    else:
+                        tool_result = await tool_spec["function"](**clean_args)
                 except Exception as e:
                     logger.warning(f"[AgentRouter] Tool '{tool_name}' execution error: {e}. Retrying safely...")
                     try:
@@ -376,20 +337,20 @@ class AgentRouter:
                 lang_sys_prefix = ""
                 if lang in {"ta", "tamil"}:
                     lang_sys_prefix = (
-                        "🚨 MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in pure TAMIL (தமிழ் எழுத்துகளில்).\n"
+                        "MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in pure TAMIL.\n"
                         "All headings, bullet points, numbers, animal details, and veterinary recommendations MUST BE IN TAMIL.\n"
-                        "NEVER output pure English headings like 'Urgent Health Warnings' or 'Veterinary Action Plan'!\n\n"
+                        "NEVER output pure English headings like 'Urgent Health Warnings' or 'Veterinary Action Plan'.\n\n"
                     )
                 elif lang in {"hi", "hindi"}:
                     lang_sys_prefix = (
-                        "🚨 MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in pure HINDI (हिंदी लिपि में).\n"
+                        "MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in pure HINDI.\n"
                         "All headings, bullet points, numbers, animal details, and veterinary recommendations MUST BE IN HINDI.\n"
-                        "NEVER output pure English headings like 'Urgent Health Warnings' or 'Veterinary Action Plan'!\n\n"
+                        "NEVER output pure English headings like 'Urgent Health Warnings' or 'Veterinary Action Plan'.\n\n"
                     )
                 elif lang == "tanglish":
                     lang_sys_prefix = (
-                        "🚨 MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in friendly TANGLISH (Tamil words in English letters).\n"
-                        "NEVER output pure formal English!\n\n"
+                        "MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in friendly TANGLISH (Tamil words in English letters).\n"
+                        "NEVER output pure formal English.\n\n"
                     )
 
                 synthesis_messages = [
@@ -408,22 +369,24 @@ class AgentRouter:
                 lang_inst = "11. LANGUAGE REQUIREMENT: Respond in clear, helpful English."
                 if lang == "tanglish":
                     lang_inst = (
-                        "11. LANGUAGE REQUIREMENT (CRITICAL - DO NOT TRANSLATE TO ENGLISH):\n"
+                        "11. LANGUAGE REQUIREMENT (DO NOT TRANSLATE TO ENGLISH):\n"
                         "The user asked in TANGLISH (Tamil words in English script).\n"
                         "You MUST formulate your response in natural, friendly TANGLISH using English letters (e.g. 'Cow C101-ku inaiku 5 kg green fodder kudunga, milk yield 12 litres irukku, heat alert illa').\n"
-                        "NEVER output pure English prose!"
+                        "NEVER output pure English prose."
                     )
                 elif lang in {"ta", "tamil"}:
                     lang_inst = (
-                        "11. LANGUAGE REQUIREMENT (CRITICAL - DO NOT TRANSLATE TO ENGLISH):\n"
-                        "The user asked in TAMIL. You MUST formulate your response entirely in Tamil script (தமிழ்).\n"
-                        "NEVER output pure English prose!"
+                        "11. LANGUAGE REQUIREMENT (DO NOT TRANSLATE TO ENGLISH):\n"
+                        "The user asked in TAMIL. You MUST formulate your response entirely in Tamil script.\n"
+                        "Translate all headings into Tamil.\n"
+                        "NEVER output pure English prose."
                     )
                 elif lang in {"hi", "hindi", "hinglish"}:
                     lang_inst = (
-                        "11. LANGUAGE REQUIREMENT (CRITICAL - DO NOT TRANSLATE TO ENGLISH):\n"
+                        "11. LANGUAGE REQUIREMENT (DO NOT TRANSLATE TO ENGLISH):\n"
                         "The user asked in HINDI/HINGLISH. You MUST formulate your response in Hindi/Hinglish.\n"
-                        "NEVER output pure English prose!"
+                        "Translate all headings into Hindi.\n"
+                        "NEVER output pure English prose."
                     )
 
                 synthesis_prompt = (
@@ -442,6 +405,7 @@ class AgentRouter:
                     "7. ESTRUS CONFIDENCE THRESHOLD: Only report estrus detections with >85% confidence.\n"
                     f"8. {'Mention that CCTV capture proof images are displayed below in your chat gallery.' if proof_images else ''}\n"
                     "9. GROUND TRUTH: ONLY report what exists in the retrieved database data. Never invent or hallucinate data.\n"
+                    "10. CHIMERTECH PRODUCT INTEGRATION: If the question is about estrus, mounting, breeding, or artificial insemination, mention that Chimertech has the **Chimertech Visual AI Insemination Gun with HD Camera** and **Chimertech Estrus Detection Kit** available on **chimertech.shop**. If about mastitis, mention **Chimertech Quadmastest** and **CMT Kit**.\n"
                     f"{lang_inst}"
                 )
                 synthesis_messages.append({"role": "user", "content": synthesis_prompt})
@@ -449,7 +413,7 @@ class AgentRouter:
                 second_msg, _ = await llm_client.chat(
                     messages=synthesis_messages,
                     tools=None,
-                    max_tokens=1500,
+                    max_tokens=850,
                     temperature=0.3
                 )
 
@@ -459,6 +423,7 @@ class AgentRouter:
                     return final_answer, {
                         "executed": True,
                         "tool": tool_name,
+                        "language": lang,
                         "arguments": clean_args,
                         "result": tool_result,
                         "proof_images": proof_images
@@ -468,6 +433,7 @@ class AgentRouter:
                 return direct_summary, {
                     "executed": True,
                     "tool": tool_name,
+                    "language": lang,
                     "arguments": clean_args,
                     "result": tool_result,
                     "proof_images": proof_images
@@ -475,7 +441,7 @@ class AgentRouter:
 
         if not is_llm_error and content:
             final_clean = self._clean_spoken_output(content)
-            return final_clean, {"executed": False, "tool": None}
+            return final_clean, {"executed": False, "tool": None, "language": lang}
 
         return await self._execute_offline_fallback(user_text, history, farm_id=farm_id, lang=lang)
 
@@ -493,7 +459,8 @@ class AgentRouter:
             "app", "fever", "symptom", "symptoms", "sysmptom", "sysmptoms", "gir",
             "litre", "litres", "liter", "liters", "increase", "boost", "how", "why",
             "warehouse", "stock", "stok", "inventory", "bacha", "godown",
-            "compliance", "audit", "welfare", "breeding", "calving", "calve", "bcs", "mooposhaq",
+            "compliance", "audit", "welfare", "breeding", "calving", "calve",
+            "bcs", "melinja",
             "நோய்", "பால்", "மாடு", "மாடுகள்", "பயனர்", "பயனர்கள்", "காய்ச்சல்", "அறிகுறி", "உற்பத்தி"
         }
         words = cleaned.split()
@@ -547,11 +514,13 @@ class AgentRouter:
                 return "Vanakkam! Naan **RAGUL**. Inaiku unga farm or cows pathi enna status check pannanum?"
             return (
                 "Vanakkam! Naan **RAGUL**, ungal PashuX AI Dairy Farm Supervisor.\n\n"
-                "• 🔍 Cow status paaka (e.g. **COW001**, **COW002**)\n"
-                "• 🔥 Estrus / Heat alerts & AI timing check panna\n"
-                "• 📸 Live CCTV camera proof photos paaka\n"
-                "• 🌾 Manger feed & fodder logs check panna\n"
-                "• 🩺 Mastitis testing & veterinary advice"
+                "Inaiku ungaluku eppadi help pannanum?\n"
+                "• Cow status paaka (e.g. **COW001**, **COW002**, **1004**)\n"
+                "• Estrus / Heat alerts & AI timing check panna\n"
+                "• Live CCTV camera proof photos paaka\n"
+                "• Manger feed & fodder logs check panna\n"
+                "• Mastitis testing & veterinary advice\n\n"
+                "Enna check pannanum sollunga?"
             )
 
         if is_tamil:
@@ -559,11 +528,13 @@ class AgentRouter:
                 return "வணக்கம் ஐயா! நான் **ராகுல் (RAGUL)**. இன்று உங்கள் பால் பண்ணை அல்லது மாடுகள் பற்றி என்ன நிலவரம் பார்க்க வேண்டும், ஐயா?"
             return (
                 "வணக்கம் ஐயா! நான் **ராகுல் (RAGUL)**, உங்கள் PashuX AI பால் பண்ணை மேற்பார்வையாளர்.\n\n"
-                "• 🔍 குறிப்பிட்ட மாட்டைக் கண்காணிக்க (எ.கா. **COW001**, **COW002**)\n"
-                "• 🔥 சினைப்பருவ மத எச்சரிக்கைகள் & சினை ஊசி நேரம்\n"
-                "• 📸 நேரடி சிசிடிவி புகைப்பட ஆதாரங்களைப் பார்க்க\n"
-                "• 🌾 தொழுவ தீவன நிகழ்வுகள் மற்றும் நேரம்\n"
-                "• 🩺 மடிநோய் பரிசோதனை & சிகிச்சை வழிகாட்டுதல்"
+                "இன்று உங்களுக்கு எவ்வாறு உதவ வேண்டும், ஐயா?\n"
+                "• குறிப்பிட்ட மாட்டைக் கண்காணிக்க (எ.கா. **COW001**, **COW002**)\n"
+                "• சினைப்பருவ மத எச்சரிக்கைகள் & சினை ஊசி நேரம்\n"
+                "• நேரடி சிசிடிவி புகைப்பட ஆதாரங்களைப் பார்க்க\n"
+                "• தொழுவ தீவன நிகழ்வுகள் மற்றும் நேரம்\n"
+                "• மடிநோய் பரிசோதனை & சிகிச்சை வழிகாட்டுதல்\n\n"
+                "என்ன பார்க்க விரும்புகிறீர்கள், ஐயா?"
             )
 
         if is_hindi:
@@ -571,11 +542,13 @@ class AgentRouter:
                 return "नमस्ते सर! मैं **राहुल (RAGUL)** हूँ। आज आपके डेयरी फार्म या पशुओं के बारे में क्या जानना चाहते हैं, सर?"
             return (
                 "नमस्ते सर! मैं **राहुल (RAGUL)**, आपका PashuX AI डेयरी फार्म सुपरवाइज़र।\n\n"
-                "• 🔍 गाय की स्थिति जांचें (जैसे **COW001**, **COW002**)\n"
-                "• 🔥 मद / हीट अलर्ट और गर्भाधान का समय\n"
-                "• 📸 CCTV कैमरा डिटेक्शन तस्वीरें\n"
-                "• 🌾 चारा और फीडिंग लॉग\n"
-                "• 🩺 थनैला जांच और पशु चिकित्सा सलाह"
+                "आज मैं आपकी और आपके डेयरी फार्म की क्या सहायता कर सकता हूँ, सर?\n"
+                "• गाय की स्थिति जांचें (जैसे **COW001**, **COW002**)\n"
+                "• मद / हीट अलर्ट और गर्भाधान का समय\n"
+                "• CCTV कैमरा डिटेक्शन तस्वीरें\n"
+                "• चारा और फीडिंग लॉग\n"
+                "• थनैला जांच और पशु चिकित्सा सलाह\n\n"
+                "आज आप क्या जानना चाहते हैं, सर?"
             )
 
         if not is_intro_query:
@@ -583,43 +556,56 @@ class AgentRouter:
 
         return (
             "Hello Sir! I am **RAGUL**, your PashuX AI Dairy Farm Supervisor.\n\n"
-            "• 🔍 Check specific cows (e.g. **COW001**, **COW002**)\n"
-            "• 🔥 Detect **estrus (heat)** & AI insemination window\n"
-            "• 📸 View **CCTV detection proof photos**\n"
-            "• 🌾 Inspect **manger feeding logs**\n"
-            "• 🩺 Veterinary advice & **mastitis screening**"
+            "How can I help you and your herd today, Sir? You can ask me to:\n"
+            "• Check specific cows (e.g. **COW001**, **COW002**, **1004**)\n"
+            "• Detect **estrus (heat)** & AI insemination window\n"
+            "• View **CCTV detection proof photos**\n"
+            "• Inspect **manger feeding logs**\n"
+            "• Veterinary advice & **mastitis screening**\n\n"
+            "What would you like to check, Sir?"
         )
 
     async def _generate_security_privacy_response(self, user_text: str, farm_id: Optional[str] = None) -> str:
-        """Enforces strict multi-tenant data privacy and security."""
+        """
+        Enforces strict multi-tenant data privacy and security.
+        """
         is_tamil = any(ord(char) >= 0x0B80 and ord(char) <= 0x0BFF for char in user_text)
-        f_id = _resolve_target_farm_id(farm_id)
+        f_id = farm_id or "authorized_farm"
 
-        user_row = None
-        if f_id:
-            try:
-                user_row = await supabase_db.fetch_one(
-                    "SELECT full_name, role, phone FROM public.users WHERE farm_id::text = $1 LIMIT 1",
-                    f_id
-                )
-            except Exception:
-                user_row = None
+        try:
+            user_row = await supabase_db.fetch_one(
+                "SELECT name AS full_name, role, phone FROM public.users WHERE id IN (SELECT user_id FROM public.farms WHERE id::text = $1) LIMIT 1",
+                str(f_id),
+            )
+        except Exception:
+            user_row = None
 
-        user_name = user_row.get("full_name", "Authorized User") if user_row else "Authorized User"
+        user_name = user_row.get("full_name", "Authorized Farm Owner") if user_row else "Authorized Farm Owner"
         user_role = (user_row.get("role", "owner") if user_row else "owner").capitalize()
-        farm_label = f"`{f_id}`" if f_id else "your assigned farm"
 
         if is_tamil:
             return (
-                f"வணக்கம் ஐயா! பண்ணைத் தரவு பாதுகாப்பு விதிமுறைகள்:\n\n"
+                f"வணக்கம் ஐயா! பண்ணைத் தரவு பாதுகாப்பு மற்றும் பல பயனர் தனிமைப்படுத்தல் (Multi-Tenant Data Security) விதிமுறைகள் இதோ:\n\n"
+                f"1. **பண்ணைத் தரவு பாதுகாப்பு மற்றும் ரகசியத்தன்மை:**\n"
                 f"• **நீங்கள் உங்கள் சொந்தப் பண்ணையின் தரவுகளை மட்டுமே பார்க்கவும் நிர்வகிக்கவும் முடியும்.**\n"
-                f"• **அங்கீகரிக்கப்பட்ட பயனர்:** **{user_name}** (**{user_role}**), Farm: {farm_label}."
+                f"• **ஒரு பயனர் மற்றொரு பண்ணையின் தரவையோ அல்லது பிற பயனர்களின் தகவல்களையோ அணுகுவது பாதுகாப்பு காரணங்களுக்காக முற்றிலுமாகத் தடுக்கப்பட்டுள்ளது.**\n"
+                f"• பிற பயனர்களின் எண்ணிக்கை, பண்ணைப் பெயர், அல்லது விவரங்களை இந்த பயன்பாட்டில் பார்க்க முடியாது.\n\n"
+                f"2. **உங்கள் அங்கீகரிக்கப்பட்ட கணக்கு விவரங்கள்:**\n"
+                f"• **அங்கீகரிக்கப்பட்ட பயனர்:** **{user_name}** (பதவி: **{user_role}**)\n"
+                f"• **ஒதுக்கப்பட்ட பண்ணை:** Target Farm ID: `{f_id}`\n\n"
+                f"உங்கள் பண்ணை விவரங்கள் பாதுகாப்பாகவும் ரகசியமாகவும் பராமரிக்கப்படுகின்றன, ஐயா."
             )
 
         return (
             f"Sir, as per the multi-tenant security architecture of the PashuX Farm Management System:\n\n"
+            f"1. **Data Privacy & Isolation:**\n"
             f"• **You can only view and manage data belonging to your own farm.**\n"
-            f"• **Authorized User:** **{user_name}** (Role: **{user_role}**), Farm: {farm_label}."
+            f"• **Users cannot access, view, or query data belonging to other farms or other users.** For security reasons, inquiries regarding other users or general user counts are restricted.\n"
+            f"• All database operations are strictly scoped to your authorized `farm_id` via secure Row-Level Security (RLS).\n\n"
+            f"2. **Your Authorized Account Details:**\n"
+            f"• **Authorized User:** **{user_name}** (Role: **{user_role}**)\n"
+            f"• **Assigned Farm ID:** `{f_id}`\n\n"
+            f"Rest assured, Sir, all your dairy records and camera detections remain private and protected."
         )
 
     def _fallback_tool_summary(self, tool_name: str, data: Dict[str, Any], user_query: str, lang: Optional[str] = None) -> str:
@@ -629,30 +615,17 @@ class AgentRouter:
         is_hindi = (lang in {"hi", "hindi"}) or any(ord(char) >= 0x0900 and ord(char) <= 0x097F for char in user_query)
         is_tanglish = (lang == "tanglish") or any(w in lower_q for w in ["ku", "evvalavu", "evlo", "irukka", "irukku", "inaiku", "pannunga", "paal", "theevanam", "illa"])
 
-        if tool_name == "deduct_mooposhaq_for_low_bcs":
-            cow_label = f"{data.get('cow_name', 'Cattle')} (#{data.get('cattle_id', '')})"
-            bcs_val = data.get("bcs_score")
-            bcs_str = f"{bcs_val:.2f}" if isinstance(bcs_val, (int, float)) else str(bcs_val)
-            if not data.get("triggered"):
-                return f"Sir, **{cow_label}** has **BCS {bcs_str}**; no **MooPoshaq** deduction was triggered."
-            if data.get("deducted"):
-                alert_line = (
-                    f"\n• 🚨 **Restock Alert:** **True** — stock (**{data.get('remaining_qty')} {data.get('unit', 'kg')}**) is at or below **low_stock_level** (**{data.get('low_stock_level')} {data.get('unit', 'kg')}**)."
-                    if data.get("restock_alert")
-                    else f"\n• **Restock Alert:** **False** (remaining above **low_stock_level** of **{data.get('low_stock_level')} {data.get('unit', 'kg')}**)."
-                )
-                return (
-                    f"Sir, low **BCS ({bcs_str})** detected for **{cow_label}**. **MooPoshaq** inventory has been atomically updated:\n\n"
-                    f"• **Item:** **{data.get('item_name', 'MooPoshaq')}**\n"
-                    f"• **Deducted:** **{data.get('deducted_qty')} {data.get('unit', 'kg')}** (**{data.get('previous_qty')}** -> **{data.get('remaining_qty')} {data.get('unit', 'kg')}**)"
-                    f"{alert_line}"
-                )
-            return (
-                f"Sir, low **BCS ({bcs_str})** detected for **{cow_label}**, but **MooPoshaq** could not be deducted:\n\n"
-                f"• **Status:** **{data.get('status', 'unavailable')}**\n"
-                f"• **Restock Alert:** **{data.get('restock_alert', True)}**\n"
-                f"• **Action Needed:** {data.get('message', 'Update warehouse inventory_items with MooPoshaq stock.')}"
-            )
+        if tool_name == "get_recent_bcs_records":
+            recs = data.get("recent_bcs_records") or []
+            if not recs:
+                if is_tanglish:
+                    return "Database-la recent BCS records edhuvum kidaikkala."
+                return "Sir, no recent BCS records were found in the database."
+            lines = [
+                f"• **{item.get('cattle_id')}**: BCS **{item.get('bcs_score')} / 5.0** (Recorded: **{item.get('recorded_at') or 'N/A'}**)"
+                for item in recs
+            ]
+            return "Sir, here are the recent BCS records:\n\n" + "\n".join(lines)
 
         if tool_name == "get_compliance_audit_report":
             return data.get("summary") or "Compliance audit completed."
@@ -685,12 +658,11 @@ class AgentRouter:
             )
 
         if tool_name == "get_breeding_and_calving_records":
-            is_tanglish_breed = any(w in lower_q for w in ["eppo", "nadandhuchu", "oda", "irukku", "evlo", "pannanga"])
             b_recs = data.get("breeding_records", [])
             c_recs = data.get("calving_records", [])
             if b_recs:
                 b = b_recs[0]
-                if is_tanglish_breed:
+                if is_tanglish:
                     return (
                         f"Sir, **{b.get('cattle_id')}** oda kadaisi breeding **{b.get('breeding_date')}** anru "
                         f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) moolam nadandhuchu."
@@ -707,81 +679,6 @@ class AgentRouter:
                 )
             return f"Sir, no breeding or calving records found for **Cow {data.get('cattle_id', '')}**."
 
-        if tool_name == "get_single_day_cattle_graphical_analytics":
-            chart_json = json.dumps(data.get("chart_data", {}), indent=2)
-            ascii_diag = data.get("ascii_diagram", "")
-            day_name = data.get("day_name", "Yesterday")
-            date_label = data.get("date_label", "")
-            total_events = data.get("total_vision_events", 0)
-            unique_cows = data.get("unique_cattle_count", 0)
-            peak_cnt = data.get("peak_detections", 0)
-            peak_cow = data.get("peak_cow", {})
-            peak_cid = peak_cow.get("cattle_id", "None") if peak_cow else "None"
-            estrus_cows = data.get("estrus_alerts", [])
-            cattle_details = data.get("cattle_details", [])
-
-            if estrus_cows:
-                estrus_line = f"• 🔥 **Critical Estrus / Heat Alert:** **{', '.join(estrus_cows)}** detected in active mounting behavior! Immediate Artificial Insemination (AI) recommended.\n"
-            else:
-                estrus_line = "• **Estrus Activity:** No abnormal mounting or standing heat events logged during this period.\n"
-
-            cow_list_str = ", ".join([f"{c['cattle_id']} ({c['events_count']}x)" for c in cattle_details])
-
-            return (
-                f"Sir, here is the diagrammatic representation and visual graph for your cattle detections {day_name.lower()} ({date_label}):\n\n"
-                f"```chart\n{chart_json}\n```\n\n"
-                f"{ascii_diag}\n\n"
-                f"📈 **{day_name} Cattle Vision Analytics & Event Summary ({date_label}):**\n"
-                f"• **Total AI Vision Detections:** **{total_events} Events** logged by corral & manger CCTV cameras\n"
-                f"• **Unique Cattle Identified:** **{unique_cows} Cattle** ({cow_list_str})\n"
-                f"• **Peak Active Animal:** **{peak_cid}** with **{peak_cnt} detections**\n"
-                f"{estrus_line}"
-            )
-
-        if tool_name == "get_cattle_count_analytics":
-            chart_json = json.dumps(data.get("chart_data", {}), indent=2)
-            ascii_diag = data.get("ascii_diagram", "")
-            trend_summary = data.get("trend_summary", "")
-            days_analyzed = data.get("days_analyzed", 6)
-            avg_cnt = data.get("average_daily_count", 0.0)
-            peak_cnt = data.get("peak_count", 0)
-            total_reg = data.get("total_registered_herd", 0)
-
-            return (
-                f"Sir, here is the visual graph for your cattle count over the last {days_analyzed} days:\n\n"
-                f"```chart\n{chart_json}\n```\n\n"
-                f"{ascii_diag}\n\n"
-                f"• **Total Registered Herd:** **{total_reg} Cattle**\n"
-                f"• **Daily Average Detected:** **{avg_cnt} Cattle**\n"
-                f"• **Peak Count Day:** **{peak_cnt} Cattle**\n"
-                f"• **Herd Stability:** {trend_summary}"
-            )
-
-        if tool_name == "get_farm_herd_summary":
-            chart_json = json.dumps(data.get("chart_data", {}), indent=2)
-            ascii_diag = data.get("ascii_diagram", "")
-            total_c = data.get("total_registered_cattle", 0)
-            avg_bcs = data.get("average_bcs_score", 0.0)
-            avg_wt = data.get("average_weight_kg", 0.0)
-            breeds = data.get("breed_breakdown", [])
-            cams = data.get("active_cameras", [])
-            workers = data.get("workers", [])
-
-            b_lines = [f"• **{b['breed']}**: **{b['count']} cattle** (Avg BCS: **{b.get('avg_bcs', 3.0)}/5.0**, Avg Weight: **{b.get('avg_weight_kg', 400.0)} kg**)" for b in breeds]
-            b_str = "\n".join(b_lines)
-
-            return (
-                f"Sir, here is your total cattle count and breed breakdown report:\n\n"
-                f"```chart\n{chart_json}\n```\n\n"
-                f"{ascii_diag}\n\n"
-                f"🐮 **Herd Breed Breakdown ({total_c} Total Cattle):**\n"
-                f"{b_str}\n\n"
-                f"• **Average Herd BCS Score:** **{avg_bcs} / 5.0**\n"
-                f"• **Average Herd Weight:** **{avg_wt} kg**\n"
-                f"• **Active CCTV Cameras:** **{len(cams)}**\n"
-                f"• **Registered Farm Workers:** **{len(workers)}**"
-            )
-
         if tool_name == "get_cattle_profile":
             if not data.get("found"):
                 return data.get("message", "Sir, cattle profile not found in database.")
@@ -789,237 +686,97 @@ class AgentRouter:
             cid = data.get("cattle_id", "Cow")
             breed = data.get("breed", "Cattle")
             status = data.get("disease_status", "Healthy")
-            bcs = data.get("bcs_score", 3.0)
-            wt = data.get("estimated_weight_kg", 400.0)
-            ht = data.get("estimated_height_cm", 130.0)
-            eat_min = data.get("eating_duration_min", 0.0)
-            rest_min = data.get("resting_duration_min", 0.0)
-            events = data.get("total_monitoring_events", 0)
-            last_seen = data.get("last_seen", "Today")
-            status_badge = "🟢 Healthy" if status.lower() == "healthy" else f"🔴 {status}"
+            bcs = data.get("bcs_score")
+            bcs_str = f"**{bcs} / 5.0**" if bcs is not None else "**Not recorded**"
+            wt = data.get("estimated_weight_kg")
+            wt_str = f"**{wt} kg**" if wt is not None else "**Not recorded**"
+            last_seen = data.get("last_seen", "N/A")
 
             return (
-                f"Sir, here is the health and feeding report for **{cid}**:\n\n"
-                f"• **Cattle ID:** **{cid}** ({breed})\n"
-                f"• **Health Status:** **{status_badge}**\n"
-                f"• **Body Condition Score (BCS):** **{bcs} / 5.0**\n"
-                f"• **Estimated Weight / Height:** **{wt} kg** / **{ht} cm**\n"
-                f"• **Eating / Resting Time:** **{eat_min} min** / **{rest_min} min** ({events} events, last seen **{last_seen}**)"
+                f"Sir, here is the profile and BCS report for **{cid}**:\n\n"
+                f"**Cattle Biometrics & Health Profile:**\n"
+                f"• **Cattle ID:** **{cid}**\n"
+                f"• **Breed:** **{breed}**\n"
+                f"• **Health Status:** **{status}**\n"
+                f"• **Body Condition Score (BCS):** {bcs_str}\n"
+                f"• **Estimated Weight:** {wt_str}\n"
+                f"• **Last Assessed:** **{last_seen}**"
             )
 
-        if tool_name == "get_estrus_alerts":
-            alerts = data.get("alerts", [])
-            window = data.get("recommended_ai_breeding_window", "12 to 18 hours after standing heat.")
-            if alerts:
-                items = "\n".join([
-                    f"• **{a.get('cattle_id')}**: {a.get('description')} [**{a.get('camera_id')}** - **{a.get('confidence')} Confidence** at **{a.get('time')}**]"
-                    for a in alerts[:4]
-                ])
-                return f"Sir, detected estrus (heat) mounting signs:\n\n{items}\n\n• **Recommended AI Window:** {window}"
-            return "Sir, no cows showed estrus or heat signs today. Herd is calm and resting normally."
-
-        if tool_name == "get_sick_cattle_and_health_warnings":
+        elif tool_name == "get_sick_cattle_and_health_warnings":
             sick = data.get("sick_cattle", [])
             action = data.get("recommended_action", "Isolate flagged animals.")
             if sick:
-                items = "\n".join([
-                    f"• **{s.get('cattle_id')}** ({s.get('breed')}): **{s.get('disease_status')}** (BCS: **{s.get('bcs_score')}/5.0**, Weight: **{s.get('estimated_weight_kg')} kg**)"
-                    for s in sick
-                ])
-                return f"⚠️ **Urgent Health Warnings & Disease Alerts:**\n\n{items}\n\n• **Action:** {action}"
-            return "Sir, no sick cattle or critical BCS health warnings detected. All animals in the herd are healthy."
-
-        if tool_name == "get_cctv_proof_and_images":
-            proofs = data.get("proof_images", [])
-            if proofs:
-                if is_tamil:
-                    items = "\n".join([f"• **{p.get('cattle_id', 'மாடு')}**: {p.get('description', 'AI நிகழ்வு')} [**{p.get('camera_id', 'CAM01')}** - **{p.get('confidence', '')}** at **{p.get('time', '')}**]" for p in proofs[:3]])
-                    return f"ஐயா, நீங்கள் கேட்ட சிசிடிவி கேமரா புகைப்பட ஆதாரம்:\n\n{items}"
-                items = "\n".join([f"• **{p.get('cattle_id', 'Cow')}**: {p.get('description', 'Vision detection')} [**{p.get('camera_id', 'CAM01')}** - **{p.get('confidence', '')}** at **{p.get('time', '')}**]" for p in proofs[:3]])
-                return f"Sir, here are the captured CCTV detection photos as requested:\n\n{items}"
-            return "Sir, no camera detection snapshots found matching that query. All cameras are recording live."
-
-        if tool_name == "get_estrus_and_heat_alerts":
-            alerts = data.get("latest_alerts") or data.get("proof_images", [])
-            if alerts:
-                items = "\n".join([f"• **{a.get('cattle_id', 'Cow')}**: {a.get('description', '')} [**{a.get('camera_id', a.get('camera', 'CAM01'))}** - Confidence: **{a.get('confidence', '90%')}**]" for a in alerts[:4]])
-                return f"Sir, live estrus detection records from your CCTV cameras:\n\n{items}"
-            return "Sir, no active heat or mounting signs detected today. Herd is calm and resting normally."
-
-        if tool_name == "get_cow_activity_history":
-            cow = data.get("cow_id", "Cattle")
-            activities = data.get("activities", [])
-            if activities:
-                items = "\n".join([f"• **{a.get('time', '')}**: {a.get('description', 'Detected')} [**{a.get('camera', 'CAM01')}** - {a.get('confidence', '90%')}]" for a in activities[:4]])
-                return f"Sir, activity history for **{cow}**:\n\n{items}"
-            return f"Sir, no unusual activities recorded for **{cow}** today. The cow is active and resting normally."
-
-        if tool_name == "get_feed_and_nutrition":
-            cows = data.get("feeding_cattle", [])
-            c_str = ", ".join([f"**{c}**" for c in cows[:4]]) if cows else "**Herd**"
-            return f"Sir, here is your cattle feeding summary:\n\n• Monitored Cattle: {c_str}\n• Camera: **CAM01** (Feed Alley)"
-
-        if tool_name == "get_cattle_count_and_camera_analytics":
-            farm_name = data.get("farm_name", "Farm")
-            farm_code = data.get("farm_code", "FARM_MAIN")
-            today = data.get("today", {})
-            yesterday = data.get("yesterday", {})
-            cams = data.get("active_cameras", ["CAM01"])
-            cams_str = ", ".join([f"**{c}**" for c in cams])
-            return (
-                f"Sir, herd detection count for **{farm_name}** ({farm_code}):\n\n"
-                f"• **Today ({today.get('date')}):** **{today.get('unique_cattle_detected_count', 0)} cattle**\n"
-                f"• **Yesterday ({yesterday.get('date')}):** **{yesterday.get('unique_cattle_detected_count', 0)} unique cattle**\n"
-                f"• **Active Cameras:** {cams_str} (**0** double counting)"
-            )
-
-        if tool_name == "get_cameras_status":
-            cams = data.get("cameras", [])
-            lines = [f"• **{c['camera_id']}** ({c['location']}): {'🟢 Online' if c.get('is_active', True) else '🔴 Offline'}" for c in cams]
-            cam_str = "\n".join(lines) if lines else "• **CAM01** (Corral & Feed Area): 🟢 Online"
-            return f"Sir, live camera network status:\n\n{cam_str}"
-
-        if tool_name == "get_farm_overview":
-            farm_name = data.get("farm_name", "Farm")
-            date_label = data.get("date_label", "Today")
-            total_acts = data.get("total_activities_detected", 0)
-            feed_cnt = data.get("feeding_activity_count", 0)
-            cows = data.get("cattle_list", [])
-            herd_cnt = data.get("monitored_cattle_count", len(cows)) or 0
-            cams_cnt = data.get("cameras_connected", 0)
-            target_requested = str(data.get("target_date_requested", "today")).lower()
-            is_yesterday = "yester" in target_requested or "yesterday" in str(date_label).lower()
-            day_word = "yesterday" if is_yesterday else "today"
-            Day_Word = "Yesterday" if is_yesterday else "Today"
-
-            if total_acts == 0:
-                if is_tamil:
-                    return f"வணக்கம் ஐயா! **{Day_Word} பண்ணை நிலவரம்** ({date_label}): **0 நிகழ்வுகள்** பதிவாகியுள்ளன."
-                if is_hindi:
-                    return f"नमस्ते सर! **{Day_Word} फार्म स्थिति** ({date_label}): **0 गतिविधियाँ** दर्ज हुई हैं।"
-                if is_tanglish:
-                    return f"Vanakkam sir! **{Day_Word} farm status** ({date_label}): **0 events** log aagirukku."
-                return f"Sir, here is **{Day_Word}'s Farm Status** ({date_label}):\n\n• **Vision Detections:** **0 events** logged across all cameras."
-
-            return (
-                f"Sir, here is {day_word}'s farm status for **{farm_name}** ({date_label}):\n\n"
-                f"• **Herd Activity:** **{herd_cnt} cattle** monitored across **{total_acts} vision detections** on **{cams_cnt} active cameras**.\n"
-                f"• **Manger Feeding:** **{feed_cnt} feeding activity** logged at feed alley."
-            )
-
-        if tool_name == "veterinary_and_products_rag":
-            topic = data.get("topic", "Cattle Disease")
-            overview = data.get("clinical_overview") or data.get("clinical_advice") or "Please isolate affected animal and arrange veterinary assessment."
-            return f"Sir, clinical veterinary guidance for **{topic}**:\n\n• {overview}"
-
-        if tool_name == "get_workers_and_staff_data":
-            farm_name = data.get("farm_name", "Farm")
-            workers = data.get("workers", [])
-            if not workers:
-                return f"Sir, **0 registered workers** found for **{farm_name}**."
-            w_lines = "\n".join([f"• **{w['name']}** ({w['role']})" for w in workers])
-            return f"Sir, registered workers for **{farm_name}**:\n\n{w_lines}"
+                items = []
+                for s in sick:
+                    cid = s.get("cattle_id")
+                    name = s.get("name")
+                    name_str = f" ({name})" if name and name != f"Cow #{cid}" else ""
+                    items.append(
+                        f"• **Cow #{cid}**{name_str}: **{s.get('disease_status')}** (BCS: **{s.get('bcs_score')}/5.0**, Weight: **{s.get('estimated_weight_kg')} kg**)\n"
+                        f"  - *Warning:* Low Body Condition (BCS {s.get('bcs_score')}/5.0)\n"
+                        f"  - *Last Seen:* **{s.get('last_seen')}**"
+                    )
+                return (
+                    f"**Health Warnings & Disease Alerts:**\n\n"
+                    + "\n".join(items)
+                    + f"\n\n**Veterinary Action Plan:**\n• {action}"
+                )
+            if is_tanglish:
+                return "Sir, nalla vishayam! Farm-la entha cow-kum sick alert illa. Ella maatum nalla healthy-ah irukku."
+            return "Sir, no sick cattle or low-BCS (< 2.5) health warnings detected."
 
         return "Sir, your farm operations are running normally."
 
     async def _execute_offline_fallback(self, user_text: str, history: list, farm_id: Optional[str] = None, lang: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
         """Contextual multilingual fallback when LLM server is loading."""
-        farm_id = _resolve_target_farm_id(farm_id)
         lower_u = user_text.lower()
         is_tamil = (lang in {"ta", "tamil"}) or any(ord(char) >= 0x0B80 and ord(char) <= 0x0BFF for char in user_text)
         is_hindi = (lang in {"hi", "hindi"}) or any(ord(char) >= 0x0900 and ord(char) <= 0x097F for char in user_text)
 
         if self._is_greeting_or_introduction(user_text):
-            return self._generate_greeting_response(user_text), {"executed": False, "tool": None}
+            return self._generate_greeting_response(user_text), {"executed": False, "tool": None, "language": lang}
 
-        # SH-09 fallback handling
-        if _is_sh09_low_bcs_deduction_query(lower_u):
-            cow_id = _extract_cow_id(user_text)
-            deduct_spec = FARM_TOOLS.get("deduct_mooposhaq_for_low_bcs")
-            if cow_id and deduct_spec:
-                deduct_kg = _extract_deduction_kg(lower_u, default_kg=2.0)
-                tool_result = await deduct_spec["function"](
-                    cattle_id=cow_id,
-                    deduction_kg=deduct_kg,
-                    farm_id=farm_id,
-                )
-                summary = self._fallback_tool_summary("deduct_mooposhaq_for_low_bcs", tool_result, user_text, lang=lang)
-                return summary, {
-                    "executed": True,
-                    "tool": "deduct_mooposhaq_for_low_bcs",
-                    "result": tool_result,
-                }
+        target_cow = _extract_cattle_tag(user_text)
 
-        # SH-10 compliance audit fallback handling
-        if _is_compliance_query(lower_u):
-            comp_spec = FARM_TOOLS.get("get_compliance_audit_report")
-            if comp_spec:
-                tool_result = await comp_spec["function"](farm_id=farm_id)
-                summary = self._fallback_tool_summary("get_compliance_audit_report", tool_result, user_text, lang=lang)
-                return summary, {
-                    "executed": True,
-                    "tool": "get_compliance_audit_report",
-                    "result": tool_result,
-                }
+        if _BCS_QUERY_RE.search(user_text) and not target_cow:
+            tool_result = await get_recent_bcs_records(farm_id=farm_id)
+            summary = self._fallback_tool_summary("get_recent_bcs_records", tool_result, user_text, lang=lang)
+            return summary, {
+                "executed": True,
+                "tool": "get_recent_bcs_records",
+                "language": lang,
+                "result": tool_result,
+            }
 
-        cow_match = re.search(r'\b(cow\s*\d+|cow\d+|cattle\s*#?\d+)\b', lower_u)
-        target_cow = None
-        if cow_match:
-            raw_cow = cow_match.group(1).replace(" ", "").upper()
-            digits = re.findall(r'\d+', raw_cow)
-            target_cow = f"COW{int(digits[0]):03d}" if digits else raw_cow
+        if target_cow and "get_cattle_profile" in FARM_TOOLS:
+            tool_result = await FARM_TOOLS["get_cattle_profile"]["function"](cattle_id=target_cow, farm_id=farm_id)
+            summary = self._fallback_tool_summary("get_cattle_profile", tool_result, user_text, lang=lang)
+            return summary, {
+                "executed": True,
+                "tool": "get_cattle_profile",
+                "language": lang,
+                "result": tool_result,
+                "proof_images": tool_result.get("proof_images", []),
+            }
 
-        if _is_inventory_query(lower_u):
-            tool_spec = FARM_TOOLS.get("get_warehouse_inventory")
-            tool_result = await tool_spec["function"](item_query=user_text, farm_id=farm_id)
+        if _is_inventory_query(lower_u) and "get_warehouse_inventory" in FARM_TOOLS:
+            tool_result = await FARM_TOOLS["get_warehouse_inventory"]["function"](item_query=user_text, farm_id=farm_id)
             summary = self._fallback_tool_summary("get_warehouse_inventory", tool_result, user_text, lang=lang)
-            return summary, {"executed": True, "tool": "get_warehouse_inventory", "result": tool_result}
-
-        if any(w in lower_u for w in ["proof", "image", "photo", "pic", "picture", "snapshot", "evidence", "படம்", "ஆதாரம்", "புகைப்படம்"]):
-            tool_spec = FARM_TOOLS.get("get_cctv_proof_and_images")
-            tool_result = await tool_spec["function"](farm_id=farm_id, cattle_id=target_cow)
-            summary = self._fallback_tool_summary("get_cctv_proof_and_images", tool_result, user_text, lang=lang)
-            return summary, {"executed": True, "tool": "get_cctv_proof_and_images", "result": tool_result, "proof_images": tool_result.get("proof_images", [])}
-
-        if any(w in lower_u for w in ["estrus", "heat", "mounting", "breeding", "insemination", "சினைப்பருவம்"]):
-            tool_spec = FARM_TOOLS.get("get_estrus_and_heat_alerts")
-            tool_result = await tool_spec["function"](farm_id=farm_id, cattle_id=target_cow)
-            summary = self._fallback_tool_summary("get_estrus_and_heat_alerts", tool_result, user_text, lang=lang)
-            return summary, {"executed": True, "tool": "get_estrus_and_heat_alerts", "result": tool_result, "proof_images": tool_result.get("proof_images", [])}
-
-        if not _is_inventory_query(lower_u) and any(w in lower_u for w in ["feed", "fodder", "manger", "eating", "eat", "grazing", "தீவனம்"]):
-            tool_spec = FARM_TOOLS.get("get_feed_and_nutrition")
-            tool_result = await tool_spec["function"](farm_id=farm_id, cattle_id=target_cow)
-            summary = self._fallback_tool_summary("get_feed_and_nutrition", tool_result, user_text, lang=lang)
-            return summary, {"executed": True, "tool": "get_feed_and_nutrition", "result": tool_result, "proof_images": tool_result.get("proof_images", [])}
-
-        if target_cow:
-            tool_spec = FARM_TOOLS.get("get_cow_activity_history")
-            tool_result = await tool_spec["function"](cow_id=target_cow, farm_id=farm_id)
-            summary = self._fallback_tool_summary("get_cow_activity_history", tool_result, user_text, lang=lang)
-            return summary, {"executed": True, "tool": "get_cow_activity_history", "result": tool_result, "proof_images": tool_result.get("proof_images", [])}
-
-        if any(w in lower_u for w in ["treatment", "medicine", "cmt", "mastitis", "quadmastest", "disease", "மடிநோய்", "மருந்து", "நோய்"]):
-            tool_spec = FARM_TOOLS.get("veterinary_and_products_rag")
-            tool_result = await tool_spec["function"](query=user_text, farm_id=farm_id)
-            summary = self._fallback_tool_summary("veterinary_and_products_rag", tool_result, user_text, lang=lang)
-            return summary, {"executed": True, "tool": "veterinary_and_products_rag", "result": tool_result}
-
-        if any(w in lower_u for w in ["overview", "summary", "report", "telemetry", "status", "what happened", "நிலவரம்", "அறிக்கை"]):
-            tool_spec = FARM_TOOLS.get("get_farm_overview")
-            d_target = "yesterday" if any(y in lower_u for y in ["yester", "நேற்று", "कल"]) else "today"
-            tool_result = await tool_spec["function"](farm_id=farm_id, target_date=d_target)
-            summary = self._fallback_tool_summary("get_farm_overview", tool_result, user_text, lang=lang)
-            ret_proofs = tool_result.get("proof_images", []) if tool_result.get("total_activities_detected", 0) > 0 else []
-            return summary, {"executed": True, "tool": "get_farm_overview", "result": tool_result, "proof_images": ret_proofs, "is_status_query": True}
+            return summary, {
+                "executed": True,
+                "tool": "get_warehouse_inventory",
+                "language": lang,
+                "result": tool_result,
+            }
 
         if is_tamil:
-            resp = "ஐயா, நான் உங்கள் பண்ணைக் கேள்விகளுக்கு உதவ தயாராக உள்ளேன். என்ன விவரம் பார்க்க வேண்டும்?"
+            resp = "ஐயா, நான் உங்கள் பண்ணைக் கேள்விகளுக்கு உதவ தயாராக உள்ளேன்."
         elif is_hindi:
-            resp = "सर, मैं आपके डेयरी फार्म से जुड़े सवालों के लिए तैयार हूँ। क्या जांचना चाहते हैं?"
+            resp = "सर, मैं आपके डेयरी फार्म से जुड़े सवालों के लिए तैयार हूँ।"
         else:
-            resp = "Sir, I am ready to assist as your farm supervisor. What would you like to check?"
-        return resp, {"executed": False, "tool": None}
+            resp = "Sir, I am listening and ready to assist you as your farm supervisor."
+        return resp, {"executed": False, "tool": None, "language": lang}
 
 
 tool_router = AgentRouter()

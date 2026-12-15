@@ -3,6 +3,7 @@ import datetime
 import json
 import logging
 import re
+from collections import defaultdict
 from typing import Dict, Any, List, Optional
 from ..database.supabase_client import supabase_db
 from ..knowledge.rag_engine import rag_engine
@@ -10,6 +11,7 @@ from ..knowledge.rag_engine import rag_engine
 logger = logging.getLogger("ragul_farm_tools")
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 NZ_REVISED_CODE_EFFECTIVE_DATE = datetime.date(2027, 4, 19)
+DEFAULT_TARGET_FARM_ID = os.getenv("TARGET_FARM_ID", "")
 
 
 def _safe_json(val: Any) -> Dict[str, Any]:
@@ -46,12 +48,9 @@ def _fmt_time(dt: Optional[Any]) -> str:
     return str(dt)
 
 
-DEFAULT_TARGET_FARM_ID = os.getenv("TARGET_FARM_ID", "")
-
-
 async def _resolve_farm_id(farm_id: Optional[str] = None) -> str:
     """Resolves farm_id dynamically from input, environment, or the first farm in public.farms."""
-    if farm_id and str(farm_id).strip():
+    if farm_id and str(farm_id).strip() and str(farm_id).strip().lower() not in {"none", "null", "undefined", "unauthenticated"}:
         return str(farm_id).strip()
     if DEFAULT_TARGET_FARM_ID.strip():
         return DEFAULT_TARGET_FARM_ID.strip()
@@ -65,16 +64,20 @@ async def _resolve_farm_id(farm_id: Optional[str] = None) -> str:
 
 
 def _normalize_erp_cow_id(cattle_id: Optional[str]) -> List[str]:
-    """Normalizes '1004', 'Cow 1004', 'गाय 1004', or 'COW1004' into candidate IDs."""
+    """Normalizes '1004', '1012', 'Cow 1004', 'गाय 1004', or 'COW1004' into candidate IDs."""
     if not cattle_id:
         return []
     raw = str(cattle_id).strip().upper()
     digits = re.findall(r"\d+", raw)
     candidates = {raw, raw.replace(" ", "")}
-    if digits:
-        num = digits[0]
-        candidates.update({num, f"COW{num}", f"COW{int(num):03d}"})
-    return list(candidates)
+    for d in digits:
+        candidates.add(d)
+        candidates.add(f"COW{d}")
+        try:
+            candidates.add(f"COW{int(d):03d}")
+        except ValueError:
+            pass
+    return [c for c in candidates if c]
 
 
 async def _table_columns(schema_name: str, table_name: str) -> set:
@@ -91,7 +94,133 @@ async def _table_columns(schema_name: str, table_name: str) -> set:
     return {r["column_name"] for r in rows}
 
 
+async def _has_public_table(table_name: str) -> bool:
+    """Checks whether a table exists in the public schema."""
+    row = await supabase_db.fetch_one(
+        """
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = $1
+        LIMIT 1
+        """,
+        table_name,
+    )
+    return bool(row)
+
+
 # ----------------- DIRECT SUPABASE AGENTIC TOOLS ----------------- #
+
+
+async def get_recent_bcs_records(farm_id: Optional[str] = None, limit: int = 25) -> Dict[str, Any]:
+    """Retrieves recent BCS records from public.bcs_tests (with fallback to public.pashux_cattle_analytics)."""
+    f_id = await _resolve_farm_id(farm_id)
+    params: List[Any] = []
+    farm_clause = ""
+    if f_id:
+        params.append(f_id)
+        farm_clause = "WHERE c.farm_id::text = $1"
+    params.append(limit)
+
+    rows = []
+    try:
+        rows = await supabase_db.fetch_all(
+            f"""
+            SELECT
+                c.id AS cattle_db_id,
+                c.cattle_tag_no,
+                c.name,
+                b.type AS breed_name,
+                bt.bcs_score,
+                bt.created_at AS recorded_at
+            FROM public.bcs_tests bt
+            JOIN public.cattles c ON c.id = bt.cattle_id
+            LEFT JOIN public.breed b ON c.breed = b.id
+            {farm_clause}
+            ORDER BY bt.created_at DESC NULLS LAST, bt.id DESC
+            LIMIT ${len(params)}
+            """,
+            *params,
+        )
+    except Exception as e:
+        logger.warning(f"[get_recent_bcs_records] Error querying bcs_tests: {e}")
+
+    if not rows and f_id:
+        try:
+            rows = await supabase_db.fetch_all(
+                """
+                SELECT
+                    c.id AS cattle_db_id,
+                    c.cattle_tag_no,
+                    c.name,
+                    b.type AS breed_name,
+                    bt.bcs_score,
+                    bt.created_at AS recorded_at
+                FROM public.bcs_tests bt
+                JOIN public.cattles c ON c.id = bt.cattle_id
+                LEFT JOIN public.breed b ON c.breed = b.id
+                WHERE bt.bcs_score IS NOT NULL
+                ORDER BY bt.created_at DESC NULLS LAST, bt.id DESC
+                LIMIT $1
+                """,
+                limit,
+            )
+        except Exception as e:
+            logger.warning(f"[get_recent_bcs_records] Fallback query failed: {e}")
+
+    records = [
+        {
+            "cattle_id": str(r.get("cattle_tag_no") or r.get("name") or r.get("cattle_db_id")),
+            "name": r.get("name"),
+            "breed": r.get("breed_name"),
+            "bcs_score": float(r["bcs_score"]),
+            "recorded_at": str(r["recorded_at"]) if r.get("recorded_at") is not None else None,
+        }
+        for r in (rows or [])
+        if r.get("bcs_score") is not None
+    ]
+
+    if not records:
+        try:
+            a_rows = await supabase_db.fetch_all(
+                """
+                SELECT
+                    c.id AS cattle_db_id,
+                    c.cattle_tag_no,
+                    c.name,
+                    b.type AS breed_name,
+                    pa.bcs_score,
+                    pa.created_at AS recorded_at
+                FROM public.pashux_cattle_analytics pa
+                JOIN public.cattles c ON c.id = pa.cattle_id
+                LEFT JOIN public.breed b ON c.breed = b.id
+                WHERE pa.bcs_score IS NOT NULL
+                ORDER BY pa.created_at DESC NULLS LAST, pa.id DESC
+                LIMIT $1
+                """,
+                limit,
+            )
+            records = [
+                {
+                    "cattle_id": str(r.get("cattle_tag_no") or r.get("name") or r.get("cattle_db_id")),
+                    "name": r.get("name"),
+                    "breed": r.get("breed_name"),
+                    "bcs_score": float(r["bcs_score"]),
+                    "recorded_at": str(r["recorded_at"]) if r.get("recorded_at") is not None else None,
+                }
+                for r in (a_rows or [])
+                if r.get("bcs_score") is not None
+            ]
+        except Exception as e:
+            logger.warning(f"[get_recent_bcs_records] Error querying pashux_cattle_analytics: {e}")
+
+    return {
+        "source": "Supabase public.bcs_tests & public.pashux_cattle_analytics",
+        "farm_id": f_id,
+        "has_bcs_records": len(records) > 0,
+        "record_count": len(records),
+        "recent_bcs_records": records,
+        "proof_images": [],
+    }
 
 
 async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional[str] = None) -> Dict[str, Any]:
@@ -122,13 +251,13 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
     if f_id:
         try:
             cam_rows = await supabase_db.fetch_all(
-                "SELECT id, camera_name, is_active FROM public.cctv_cameras WHERE farm_id::text = $1",
+                "SELECT id, camera_name, status FROM public.cctv_cameras WHERE farm_id::text = $1",
                 f_id,
             )
             cameras = [dict(c) for c in cam_rows]
         except Exception:
             try:
-                cam_rows = await supabase_db.fetch_all("SELECT id, camera_name, is_active FROM public.cctv_cameras")
+                cam_rows = await supabase_db.fetch_all("SELECT id, camera_name FROM public.cctv_cameras")
                 cameras = [dict(c) for c in cam_rows]
             except Exception:
                 cameras = []
@@ -138,9 +267,9 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
         try:
             cow_rows = await supabase_db.fetch_all(
                 """
-                SELECT id as cattle_id, cattle_tag_no, name 
-                FROM public.cattles 
-                WHERE farm_id::text = $1 
+                SELECT id as cattle_id, cattle_tag_no, name
+                FROM public.cattles
+                WHERE farm_id::text = $1
                 ORDER BY id ASC;
                 """,
                 f_id,
@@ -154,13 +283,18 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
                 registered_cattle = [dict(r) for r in cow_rows]
             except Exception:
                 registered_cattle = []
-    cows = [str(c.get("cattle_tag_no") or c.get("cattle_id")) for c in registered_cattle if c.get("cattle_id") or c.get("cattle_tag_no")]
+    cows = [
+        str(c.get("cattle_tag_no") or c.get("cattle_id"))
+        for c in registered_cattle
+        if c.get("cattle_id") or c.get("cattle_tag_no")
+    ]
 
     is_today = bool(target_date and "today" in target_date.lower())
     is_yesterday = bool(target_date and "yester" in target_date.lower())
 
     today_rows = []
-    if f_id:
+    yesterday_rows = []
+    if f_id and await _has_public_table("farm_activities"):
         try:
             today_rows = await supabase_db.fetch_all(
                 """
@@ -174,12 +308,6 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
                 f_id,
                 datetime.date.fromisoformat(today_str),
             )
-        except Exception:
-            today_rows = []
-
-    yesterday_rows = []
-    if f_id:
-        try:
             yesterday_rows = await supabase_db.fetch_all(
                 """
                 SELECT activity_id, camera_id, cattle_id, confidence_score, description, start_time,
@@ -193,6 +321,7 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
                 datetime.date.fromisoformat(yesterday_str),
             )
         except Exception:
+            today_rows = []
             yesterday_rows = []
 
     target_rows = (
@@ -235,7 +364,7 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
     for r in target_rows:
         bcs = r.get("bcs_score")
         c_id = r.get("cattle_id")
-        if bcs is not None and float(bcs) < 2.0 and c_id not in seen_bcs_cows:
+        if bcs is not None and float(bcs) < 2.5 and c_id not in seen_bcs_cows:
             seen_bcs_cows.add(c_id)
             conf_val = float(r.get("confidence_score") or 0.85)
             img_p = r.get("captured_image_storage_path")
@@ -243,7 +372,7 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
                 {
                     "activity_id": str(r["activity_id"]),
                     "cattle_id": c_id,
-                    "bcs_score": round(float(bcs), 1),
+                    "bcs_score": round(float(bcs), 2),
                     "breed": r.get("breed") or "Cattle",
                     "camera_id": r.get("camera_id", "CAM01"),
                     "time": _fmt_time(r.get("start_time")),
@@ -363,7 +492,7 @@ async def get_farm_overview(farm_id: Optional[str] = None, target_date: Optional
         "proof_images": proof_images,
         "historical_note": (
             f"Previous detections were logged on yesterday ({yesterday_str}): {len(yesterday_rows)} total events."
-            if len(today_rows) == 0
+            if len(today_rows) == 0 and len(yesterday_rows) > 0
             else ""
         ),
     }
@@ -384,30 +513,32 @@ async def get_estrus_and_heat_alerts(
     today_str = now_ist.strftime("%Y-%m-%d")
     yesterday_str = (now_ist - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
-    query = """
-        SELECT 
-            activity_id, farm_id, camera_id, cattle_id, detection_date,
-            start_time, end_time, confidence_score, description,
-            ai_detection_result, captured_image_storage_path, captured_video_storage_path
-        FROM public.farm_activities
-        WHERE activity_type = 'estrus_detected'
-    """
-    params = []
-    if f_id:
-        params.append(f_id)
-        query += f" AND farm_id::text = ${len(params)}"
-    if cattle_id:
-        params.append(f"%{cattle_id.strip()}%")
-        query += f" AND (LOWER(cattle_id) LIKE LOWER(${len(params)}) OR description ILIKE ${len(params)})"
-    if target_date and "today" in target_date.lower():
-        params.append(datetime.date.fromisoformat(today_str))
-        query += f" AND (start_time AT TIME ZONE 'Asia/Kolkata')::date = ${len(params)}::date"
-    elif target_date and "yester" in target_date.lower():
-        params.append(datetime.date.fromisoformat(yesterday_str))
-        query += f" AND (start_time AT TIME ZONE 'Asia/Kolkata')::date = ${len(params)}::date"
+    rows = []
+    if await _has_public_table("farm_activities"):
+        query = """
+            SELECT
+                activity_id, farm_id, camera_id, cattle_id, detection_date,
+                start_time, end_time, confidence_score, description,
+                ai_detection_result, captured_image_storage_path, captured_video_storage_path
+            FROM public.farm_activities
+            WHERE activity_type = 'estrus_detected'
+        """
+        params: List[Any] = []
+        if f_id:
+            params.append(f_id)
+            query += f" AND farm_id::text = ${len(params)}"
+        if cattle_id:
+            params.append(f"%{cattle_id.strip()}%")
+            query += f" AND (LOWER(cattle_id) LIKE LOWER(${len(params)}) OR description ILIKE ${len(params)})"
+        if target_date and "today" in target_date.lower():
+            params.append(datetime.date.fromisoformat(today_str))
+            query += f" AND (start_time AT TIME ZONE 'Asia/Kolkata')::date = ${len(params)}::date"
+        elif target_date and "yester" in target_date.lower():
+            params.append(datetime.date.fromisoformat(yesterday_str))
+            query += f" AND (start_time AT TIME ZONE 'Asia/Kolkata')::date = ${len(params)}::date"
 
-    query += " ORDER BY confidence_score DESC, start_time DESC LIMIT 10;"
-    rows = await supabase_db.fetch_all(query, *params)
+        query += " ORDER BY confidence_score DESC, start_time DESC LIMIT 10;"
+        rows = await supabase_db.fetch_all(query, *params)
 
     alerts = []
     affected_cows = set()
@@ -495,24 +626,26 @@ async def get_feed_and_nutrition(farm_id: Optional[str] = None, cattle_id: Optio
     """
     f_id = await _resolve_farm_id(farm_id)
 
-    query = """
-        SELECT 
-            activity_id, farm_id, camera_id, cattle_id, detection_date,
-            start_time, end_time, activity_duration, confidence_score,
-            description, ai_detection_result, captured_image_storage_path, captured_video_storage_path
-        FROM public.farm_activities
-        WHERE (activity_type LIKE '%feed%' OR activity_type = 'feeding_activity')
-    """
-    params = []
-    if f_id:
-        params.append(f_id)
-        query += f" AND farm_id::text = ${len(params)}"
-    if cattle_id:
-        params.append(f"%{cattle_id.strip()}%")
-        query += f" AND LOWER(cattle_id) LIKE LOWER(${len(params)})"
+    rows = []
+    if await _has_public_table("farm_activities"):
+        query = """
+            SELECT
+                activity_id, farm_id, camera_id, cattle_id, detection_date,
+                start_time, end_time, activity_duration, confidence_score,
+                description, ai_detection_result, captured_image_storage_path, captured_video_storage_path
+            FROM public.farm_activities
+            WHERE (activity_type LIKE '%feed%' OR activity_type = 'feeding_activity')
+        """
+        params: List[Any] = []
+        if f_id:
+            params.append(f_id)
+            query += f" AND farm_id::text = ${len(params)}"
+        if cattle_id:
+            params.append(f"%{cattle_id.strip()}%")
+            query += f" AND LOWER(cattle_id) LIKE LOWER(${len(params)})"
 
-    query += " ORDER BY start_time DESC LIMIT 10;"
-    rows = await supabase_db.fetch_all(query, *params)
+        query += " ORDER BY start_time DESC LIMIT 10;"
+        rows = await supabase_db.fetch_all(query, *params)
 
     events = []
     feeding_cows = set()
@@ -578,27 +711,29 @@ async def get_cctv_proof_and_images(
     """
     f_id = await _resolve_farm_id(farm_id)
 
-    query = """
-        SELECT 
-            activity_id, farm_id, camera_id, cattle_id, activity_type,
-            detection_date, start_time, confidence_score, description,
-            captured_image_storage_path, captured_video_storage_path
-        FROM public.farm_activities
-        WHERE captured_image_storage_path IS NOT NULL AND captured_image_storage_path != ''
-    """
-    params = []
-    if f_id:
-        params.append(f_id)
-        query += f" AND farm_id::text = ${len(params)}"
-    if cattle_id:
-        params.append(f"%{cattle_id.strip()}%")
-        query += f" AND (cattle_id ILIKE ${len(params)} OR description ILIKE ${len(params)})"
-    if activity_type:
-        params.append(f"%{activity_type.strip()}%")
-        query += f" AND activity_type ILIKE ${len(params)}"
+    rows = []
+    if await _has_public_table("farm_activities"):
+        query = """
+            SELECT
+                activity_id, farm_id, camera_id, cattle_id, activity_type,
+                detection_date, start_time, confidence_score, description,
+                captured_image_storage_path, captured_video_storage_path
+            FROM public.farm_activities
+            WHERE captured_image_storage_path IS NOT NULL AND captured_image_storage_path != ''
+        """
+        params: List[Any] = []
+        if f_id:
+            params.append(f_id)
+            query += f" AND farm_id::text = ${len(params)}"
+        if cattle_id:
+            params.append(f"%{cattle_id.strip()}%")
+            query += f" AND (cattle_id ILIKE ${len(params)} OR description ILIKE ${len(params)})"
+        if activity_type:
+            params.append(f"%{activity_type.strip()}%")
+            query += f" AND activity_type ILIKE ${len(params)}"
 
-    query += f" ORDER BY confidence_score DESC, start_time DESC LIMIT {max(1, min(limit, 8))};"
-    rows = await supabase_db.fetch_all(query, *params)
+        query += f" ORDER BY confidence_score DESC, start_time DESC LIMIT {max(1, min(limit, 8))};"
+        rows = await supabase_db.fetch_all(query, *params)
 
     proof_list = []
     for r in rows:
@@ -641,33 +776,40 @@ async def get_cameras_status(farm_id: Optional[str] = None) -> Dict[str, Any]:
     coverage zones, RTSP streams, and the latest event detected by each camera.
     """
     f_id = await _resolve_farm_id(farm_id)
+    has_farm_activities = await _has_public_table("farm_activities")
 
-    cam_query = "SELECT * FROM public.cameras"
-    params = []
-    if f_id:
-        params.append(f_id)
-        cam_query += " WHERE farm_id::text = $1"
-
-    cameras = await supabase_db.fetch_all(cam_query, *params)
+    cam_table = "public.cctv_cameras" if await _has_public_table("cctv_cameras") else (
+        "public.cameras" if await _has_public_table("cameras") else None
+    )
+    cameras = []
+    if cam_table:
+        cam_query = f"SELECT * FROM {cam_table}"
+        params: List[Any] = []
+        if f_id:
+            params.append(f_id)
+            cam_query += " WHERE farm_id::text = $1"
+        cameras = await supabase_db.fetch_all(cam_query, *params)
 
     cam_reports = []
     for c in cameras:
         cam_id = c["id"]
-        latest_act = await supabase_db.fetch_one(
-            """
-            SELECT activity_type, description, confidence_score, start_time, cattle_id,
-                   captured_image_storage_path
-            FROM public.farm_activities
-            WHERE camera_id = $1 ORDER BY start_time DESC LIMIT 1;
-            """,
-            cam_id,
-        )
+        latest_act = None
+        if has_farm_activities:
+            latest_act = await supabase_db.fetch_one(
+                """
+                SELECT activity_type, description, confidence_score, start_time, cattle_id,
+                       captured_image_storage_path
+                FROM public.farm_activities
+                WHERE camera_id::text = $1 ORDER BY start_time DESC LIMIT 1;
+                """,
+                str(cam_id),
+            )
 
         cam_reports.append(
             {
                 "camera_id": cam_id,
                 "name": c.get("camera_name", f"Camera {cam_id}"),
-                "location": c.get("location_description", "Feed & Corral Area"),
+                "location": c.get("location_description") or c.get("location") or "Feed & Corral Area",
                 "is_active": c.get("is_active", True),
                 "rtsp_url": c.get("rtsp_url"),
                 "latest_detection": (
@@ -698,26 +840,34 @@ async def get_cameras_status(farm_id: Optional[str] = None) -> Dict[str, Any]:
 async def get_cow_activity_history(cow_id: str, farm_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Retrieve full vision history, mounting events, feeding duration,
-    and CCTV photo proof for a specific cow (e.g. COW001, COW002, COW003).
+    and CCTV photo proof for a specific cow (e.g. COW001, COW002, COW003, 1004, 1012).
     """
     f_id = await _resolve_farm_id(farm_id)
     ident = cow_id.strip()
+    candidates = [c.upper() for c in _normalize_erp_cow_id(ident)]
+    if ident.upper() not in candidates:
+        candidates.append(ident.upper())
 
-    query = """
-        SELECT 
-            activity_id, camera_id, activity_type, detection_date,
-            start_time, end_time, activity_duration, confidence_score,
-            description, ai_detection_result, status, captured_image_storage_path
-        FROM public.farm_activities
-        WHERE (LOWER(cattle_id) = LOWER($1) OR description ILIKE '%' || $1 || '%')
-    """
-    params = [ident]
-    if f_id:
-        params.append(f_id)
-        query += f" AND farm_id::text = ${len(params)}"
+    rows = []
+    if await _has_public_table("farm_activities"):
+        query = """
+            SELECT
+                activity_id, camera_id, activity_type, detection_date,
+                start_time, end_time, activity_duration, confidence_score,
+                description, ai_detection_result, status, captured_image_storage_path
+            FROM public.farm_activities
+            WHERE (
+                UPPER(TRIM(COALESCE(cattle_id, ''))) = ANY($1::text[])
+                OR description ILIKE '%' || $2 || '%'
+            )
+        """
+        params: List[Any] = [candidates, ident]
+        if f_id:
+            params.append(f_id)
+            query += f" AND farm_id::text = ${len(params)}"
 
-    query += " ORDER BY start_time DESC LIMIT 15;"
-    rows = await supabase_db.fetch_all(query, *params)
+        query += " ORDER BY start_time DESC LIMIT 15;"
+        rows = await supabase_db.fetch_all(query, *params)
 
     if not rows:
         return {
@@ -736,7 +886,7 @@ async def get_cow_activity_history(cow_id: str, farm_id: Optional[str] = None) -
             proof_images.append(
                 {
                     "activity_id": str(r["activity_id"]),
-                    "cattle_id": ident,
+                    "cattle_id": r.get("cattle_id") or ident,
                     "camera_id": r.get("camera_id", "CAM01"),
                     "time": _fmt_time(r.get("start_time")),
                     "confidence": f"{round(float(r.get('confidence_score', 0.9)) * 100)}%",
@@ -773,8 +923,7 @@ async def get_cow_activity_history(cow_id: str, farm_id: Optional[str] = None) -
 
 async def get_workers_and_staff_data(farm_id: Optional[str] = None, date_str: Optional[str] = None) -> Dict[str, Any]:
     """
-    Query the real live Supabase database for workers registered under this farm
-    and any worker activity logs in farm_activities.
+    Query the real live Supabase database for workers registered under this farm.
     """
     f_id = await _resolve_farm_id(farm_id)
     farm = None
@@ -784,23 +933,23 @@ async def get_workers_and_staff_data(farm_id: Optional[str] = None, date_str: Op
     farm_code = farm.get("farm_code", "FARM_MAIN") if farm else "FARM_MAIN"
 
     db_workers = []
-    if f_id:
+    if f_id and await _has_public_table("employees"):
         try:
             db_workers = await supabase_db.fetch_all(
-                "SELECT id, full_name, role, phone, created_at FROM public.users WHERE farm_id::text = $1 AND role != 'owner'",
+                "SELECT id, employee_name AS full_name, role, phone, created_at FROM public.employees WHERE farm_id::text = $1",
                 f_id,
             )
         except Exception as e:
-            logger.warning(f"Error querying users for workers: {e}")
+            logger.warning(f"Error querying employees for workers: {e}")
             db_workers = []
 
     worker_activities = []
-    if f_id:
+    if f_id and await _has_public_table("farm_activities"):
         try:
             worker_activities = await supabase_db.fetch_all(
-                """SELECT activity_id, worker_id, activity_type, start_time, description 
-                   FROM public.farm_activities 
-                   WHERE farm_id::text = $1 AND worker_id IS NOT NULL 
+                """SELECT activity_id, worker_id, activity_type, start_time, description
+                   FROM public.farm_activities
+                   WHERE farm_id::text = $1 AND worker_id IS NOT NULL
                    ORDER BY start_time DESC LIMIT 10""",
                 f_id,
             )
@@ -811,7 +960,7 @@ async def get_workers_and_staff_data(farm_id: Optional[str] = None, date_str: Op
     has_data = len(db_workers) > 0 or len(worker_activities) > 0
 
     return {
-        "source": "Live Supabase Database (public.users & public.farm_activities)",
+        "source": "Live Supabase Database (public.employees)",
         "farm_id": f_id,
         "farm_name": farm_name,
         "farm_code": farm_code,
@@ -845,32 +994,32 @@ async def get_cattle_count_and_camera_analytics(farm_id: Optional[str] = None) -
     farm_code = farm.get("farm_code", "FARM_MAIN") if farm else "FARM_MAIN"
 
     cams = []
-    if f_id:
+    if f_id and await _has_public_table("cctv_cameras"):
         cams = await supabase_db.fetch_all(
-            "SELECT id, camera_name, location_description, is_active FROM public.cameras WHERE farm_id::text = $1",
+            "SELECT id, camera_name FROM public.cctv_cameras WHERE farm_id::text = $1",
             f_id,
         )
-    active_cameras = [c["id"] for c in cams if c.get("is_active", True)] or ["CAM01"]
+    active_cameras = [str(c["id"]) for c in cams] or ["CAM01"]
 
-    all_cows = (
+    cattle_rows = (
         await supabase_db.fetch_all(
-            "SELECT DISTINCT cattle_id FROM public.farm_activities WHERE farm_id::text = $1",
+            "SELECT COALESCE(cattle_tag_no::text, id::text) AS cid FROM public.cattles WHERE farm_id::text = $1",
             f_id,
         )
         if f_id
         else []
     )
-    registered_cows_list = sorted([c["cattle_id"] for c in all_cows if c.get("cattle_id")])
+    registered_cows_list = sorted([c["cid"] for c in cattle_rows if c.get("cid")])
 
     now_ist = datetime.datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
     yesterday_str = (now_ist - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
     rows = []
-    if f_id:
+    if f_id and await _has_public_table("farm_activities"):
         rows = await supabase_db.fetch_all(
             """
-            SELECT 
+            SELECT
                 (start_time AT TIME ZONE 'Asia/Kolkata')::date as detect_date,
                 cattle_id,
                 camera_id,
@@ -882,8 +1031,6 @@ async def get_cattle_count_and_camera_analytics(farm_id: Optional[str] = None) -
             """,
             f_id,
         )
-
-    from collections import defaultdict
 
     by_date = defaultdict(
         lambda: {
@@ -934,7 +1081,7 @@ async def get_cattle_count_and_camera_analytics(farm_id: Optional[str] = None) -
     yesterday_cross_dups = [c for c, cams_set in yesterday_data["cow_cameras"].items() if len(cams_set) > 1]
 
     return {
-        "source": "Live Supabase Vision Telemetry (public.farm_activities & public.cameras)",
+        "source": "Live Supabase Vision Telemetry (public.cattles & public.cctv_cameras)",
         "farm_id": f_id,
         "farm_name": farm_name,
         "farm_code": farm_code,
@@ -1054,14 +1201,37 @@ async def calculate_nasem_dairy_nutrition_and_feed(
             return await veterinary_and_products_rag(query=query, farm_id=farm_id)
 
     if cattle_id and (bw_kg is None or bcs is None):
+        cands = [c.upper() for c in _normalize_erp_cow_id(cattle_id)]
+        digits = re.findall(r"\d+", str(cattle_id))
+        num_str = digits[0] if digits else str(cattle_id).strip()
         try:
             cow = await supabase_db.fetch_one(
-                "SELECT weight as estimated_weight_kg FROM public.cattles WHERE (farm_id::text = $1 OR $1 = '') AND (name ILIKE $2 OR cattle_tag_no::text = $2) LIMIT 1",
+                """
+                SELECT c.weight AS estimated_weight_kg,
+                       (
+                           SELECT a.bcs_score
+                           FROM public.pashux_cattle_analytics a
+                           WHERE a.cattle_id = c.id AND a.bcs_score IS NOT NULL
+                           ORDER BY a.created_at DESC LIMIT 1
+                       ) AS latest_bcs
+                FROM public.cattles c
+                WHERE (c.farm_id::text = $1 OR $1 = '')
+                  AND (
+                      UPPER(TRIM(COALESCE(c.cattle_tag_no::text, ''))) = ANY($2::text[])
+                      OR UPPER(TRIM(COALESCE(c.name, ''))) = ANY($2::text[])
+                      OR c.id::text = $3
+                  )
+                LIMIT 1
+                """,
                 f_id,
-                str(cattle_id).strip(),
+                cands or [str(cattle_id).strip().upper()],
+                num_str,
             )
-            if cow and bw_kg is None and cow.get("estimated_weight_kg"):
-                bw_kg = float(cow["estimated_weight_kg"])
+            if cow:
+                if bw_kg is None and cow.get("estimated_weight_kg"):
+                    bw_kg = float(cow["estimated_weight_kg"])
+                if bcs is None and cow.get("latest_bcs") is not None:
+                    bcs = float(cow["latest_bcs"])
         except Exception:
             pass
 
@@ -1174,106 +1344,146 @@ async def calculate_nasem_dairy_nutrition_and_feed(
 
 async def get_cattle_profile(cattle_id: Optional[str] = None, farm_id: Optional[str] = None) -> Dict[str, Any]:
     """
-    Fetch detailed profile, breed, Body Condition Score (BCS), estimated weight, height,
-    and disease status for a specific cow ID or all cattle in the farm.
+    DEF-04: Fetch detailed profile, breed, latest Body Condition Score (BCS),
+    estimated weight, and health status for a specific cow tag/ID
+    (supporting numeric tags like '1004' and '1012', 'Cow 1004', 'COW1004') or all cattle.
     """
     f_id = await _resolve_farm_id(farm_id)
     if cattle_id and str(cattle_id).strip():
-        c_id = str(cattle_id).strip().upper()
-        cow = None
-        feed_stats = None
-        try:
-            cow = await supabase_db.fetch_one(
-                """
-                SELECT id as cattle_id, cattle_tag_no, name, weight as estimated_weight_kg
-                FROM public.cattles
-                WHERE (farm_id::text = $1 OR $1 = '') AND (name ILIKE $2 OR cattle_tag_no::text = $2);
-                """,
-                f_id,
-                c_id,
-            )
-        except Exception:
-            pass
+        raw_input = str(cattle_id).strip()
+        candidates = [c.upper() for c in _normalize_erp_cow_id(raw_input)]
+        digits = re.findall(r"\d+", raw_input)
+        numeric_tag = digits[0] if digits else raw_input.upper()
 
-        try:
-            feed_stats = await supabase_db.fetch_one(
-                """
-                SELECT 
-                    ROUND(SUM(COALESCE(eating_duration_sec, 0))::numeric, 1) as total_eating_seconds,
-                    ROUND(SUM(COALESCE(resting_duration_sec, 0))::numeric, 1) as total_resting_seconds,
-                    COUNT(*) as total_events
-                FROM public.farm_activities
-                WHERE farm_id::text = $1 AND cattle_id ILIKE $2;
-                """,
-                f_id,
-                c_id,
+        base_sql = """
+            SELECT c.id AS cattle_id,
+                   c.farm_id,
+                   c.cattle_tag_no,
+                   c.name,
+                   c.weight AS estimated_weight_kg,
+                   c.top_view AS captured_image_storage_path,
+                   COALESCE(a.breed, b.type) AS breed,
+                   a.bcs_score,
+                   a.health_status AS disease_status,
+                   a.created_at AS last_seen
+            FROM public.cattles c
+            LEFT JOIN public.breed b ON c.breed = b.id
+            LEFT JOIN LATERAL (
+                SELECT breed, bcs_score, health_status, created_at
+                FROM public.pashux_cattle_analytics
+                WHERE cattle_id = c.id
+                ORDER BY (bcs_score IS NOT NULL) DESC, created_at DESC
+                LIMIT 1
+            ) a ON TRUE
+            WHERE (
+                UPPER(TRIM(COALESCE(c.cattle_tag_no::text, ''))) = ANY($1::text[])
+                OR UPPER(TRIM(COALESCE(c.name, ''))) = ANY($1::text[])
+                OR c.id::text = $2
             )
-        except Exception:
-            pass
+        """
+
+        cow = None
+        try:
+            if f_id:
+                cow = await supabase_db.fetch_one(
+                    base_sql + " AND c.farm_id::text = $3 LIMIT 1;",
+                    candidates,
+                    numeric_tag,
+                    f_id,
+                )
+            if not cow:
+                cow = await supabase_db.fetch_one(
+                    base_sql + " ORDER BY c.id ASC LIMIT 1;",
+                    candidates,
+                    numeric_tag,
+                )
+        except Exception as e:
+            logger.warning(f"[get_cattle_profile] Error querying cattles for '{raw_input}': {e}")
+
+        if cow and cow.get("bcs_score") is None:
+            try:
+                bcs_row = await supabase_db.fetch_one(
+                    """
+                    SELECT bcs_score, body_condition_status, condition_status, estimated_body_weight, created_at
+                    FROM public.bcs_tests
+                    WHERE cattle_id = $1 AND bcs_score IS NOT NULL
+                    ORDER BY created_at DESC
+                    LIMIT 1;
+                    """,
+                    cow["cattle_id"],
+                )
+                if bcs_row:
+                    cow["bcs_score"] = bcs_row["bcs_score"]
+                    cow["disease_status"] = (
+                        cow.get("disease_status")
+                        or bcs_row.get("body_condition_status")
+                        or bcs_row.get("condition_status")
+                    )
+                    if not cow.get("estimated_weight_kg") and bcs_row.get("estimated_body_weight"):
+                        cow["estimated_weight_kg"] = bcs_row["estimated_body_weight"]
+                    if not cow.get("last_seen"):
+                        cow["last_seen"] = bcs_row.get("created_at")
+            except Exception as e:
+                logger.warning(f"[get_cattle_profile] Error querying bcs_tests: {e}")
 
         if not cow:
             return {
-                "source": "Supabase public.cattle",
+                "source": "Supabase public.cattles",
                 "farm_id": f_id,
-                "cattle_id": c_id,
+                "cattle_id": raw_input,
                 "found": False,
-                "message": f"Cattle {c_id} not found in farm registry.",
+                "message": f"Cattle {raw_input} not found in farm registry.",
             }
 
+        display_id = str(cow.get("cattle_tag_no") or cow["cattle_id"])
         img_p = cow.get("captured_image_storage_path")
-        eating_sec = float(feed_stats.get("total_eating_seconds") or 0.0) if feed_stats else 0.0
-        resting_sec = float(feed_stats.get("total_resting_seconds") or 0.0) if feed_stats else 0.0
 
         proof_images = []
         if img_p:
             proof_images.append(
                 {
-                    "cattle_id": c_id,
+                    "cattle_id": display_id,
                     "camera_id": "CAM01",
                     "time": _fmt_time(cow.get("last_seen")),
                     "confidence": "94%",
-                    "description": f"Profile snapshot for {c_id} ({cow.get('breed', 'Cattle')})",
+                    "description": f"Profile snapshot for {display_id} ({cow.get('breed') or 'Cattle'})",
                     "image_url": f"/api/media/image?path={img_p}",
                 }
             )
 
         return {
-            "source": "Supabase public.cattle & public.farm_activities",
-            "farm_id": f_id,
-            "cattle_id": cow["cattle_id"],
+            "source": "Supabase public.cattles, public.pashux_cattle_analytics & public.bcs_tests",
+            "farm_id": str(cow.get("farm_id") or f_id),
+            "cattle_id": display_id,
+            "internal_id": cow["cattle_id"],
+            "name": cow.get("name"),
             "found": True,
-            "breed": cow.get("breed", "Cattle"),
-            "disease_status": cow.get("disease_status", "Healthy"),
-            "bcs_score": float(cow.get("bcs_score") or 3.0),
-            "estimated_weight_kg": float(cow.get("estimated_weight_kg") or 400.0),
-            "estimated_height_cm": float(cow.get("estimated_height_cm") or 130.0),
+            "breed": cow.get("breed") or "Cattle",
+            "disease_status": cow.get("disease_status") or "Healthy",
+            "bcs_score": round(float(cow["bcs_score"]), 2) if cow.get("bcs_score") is not None else None,
+            "estimated_weight_kg": float(cow["estimated_weight_kg"]) if cow.get("estimated_weight_kg") is not None else None,
             "last_seen": _fmt_time(cow.get("last_seen")),
-            "eating_duration_min": round(eating_sec / 60.0, 1),
-            "resting_duration_min": round(resting_sec / 60.0, 1),
-            "total_monitoring_events": int(feed_stats.get("total_events") or 0) if feed_stats else 0,
             "proof_images": proof_images,
         }
-    else:
+
+    cows = []
+    try:
+        cows_raw = await supabase_db.fetch_all(
+            """
+            SELECT id as cattle_id, cattle_tag_no, name, weight as estimated_weight_kg
+            FROM public.cattles
+            ORDER BY id ASC;
+            """
+        )
+        cows = [dict(c) for c in cows_raw]
+    except Exception:
         cows = []
-        try:
-            cows_raw = await supabase_db.fetch_all(
-                """
-                SELECT id as cattle_id, cattle_tag_no, name, weight as estimated_weight_kg
-                FROM public.cattles
-                WHERE (farm_id::text = $1 OR $1 = '')
-                ORDER BY id ASC;
-                """,
-                f_id,
-            )
-            cows = [dict(c) for c in cows_raw]
-        except Exception:
-            cows = []
-        return {
-            "source": "Supabase public.cattles",
-            "farm_id": f_id,
-            "total_cattle": len(cows),
-            "cattle": cows,
-        }
+    return {
+        "source": "Supabase public.cattles",
+        "farm_id": f_id,
+        "total_cattle": len(cows),
+        "cattle": cows,
+    }
 
 
 async def get_estrus_alerts(date: Optional[str] = None, farm_id: Optional[str] = None) -> Dict[str, Any]:
@@ -1281,32 +1491,34 @@ async def get_estrus_alerts(date: Optional[str] = None, farm_id: Optional[str] =
     Query all detected cattle estrus / heat mounting events to help farmers identify which cows are ready for artificial insemination or breeding.
     """
     f_id = await _resolve_farm_id(farm_id)
-    query = """
-        SELECT cattle_id, activity_type, confidence_score, description, start_time,
-               captured_video_storage_path, captured_image_storage_path, camera_id,
-               ai_detection_result, detection_date
-        FROM public.farm_activities
-        WHERE farm_id::text = $1
-          AND activity_type = 'estrus_detected'
-    """
-    params = [f_id]
-    if date and str(date).strip():
-        d_str = str(date).strip().lower()
-        now_ist = datetime.datetime.now(IST).date()
-        if "today" in d_str:
-            target_d = now_ist
-        elif "yester" in d_str:
-            target_d = now_ist - datetime.timedelta(days=1)
-        else:
-            try:
-                target_d = datetime.date.fromisoformat(d_str)
-            except Exception:
+    rows = []
+    if await _has_public_table("farm_activities"):
+        query = """
+            SELECT cattle_id, activity_type, confidence_score, description, start_time,
+                   captured_video_storage_path, captured_image_storage_path, camera_id,
+                   ai_detection_result, detection_date
+            FROM public.farm_activities
+            WHERE farm_id::text = $1
+              AND activity_type = 'estrus_detected'
+        """
+        params: List[Any] = [f_id]
+        if date and str(date).strip():
+            d_str = str(date).strip().lower()
+            now_ist = datetime.datetime.now(IST).date()
+            if "today" in d_str:
                 target_d = now_ist
-        params.append(target_d)
-        query += f" AND (detection_date = ${len(params)} OR (start_time AT TIME ZONE 'Asia/Kolkata')::date = ${len(params)})"
+            elif "yester" in d_str:
+                target_d = now_ist - datetime.timedelta(days=1)
+            else:
+                try:
+                    target_d = datetime.date.fromisoformat(d_str)
+                except Exception:
+                    target_d = now_ist
+            params.append(target_d)
+            query += f" AND (detection_date = ${len(params)} OR (start_time AT TIME ZONE 'Asia/Kolkata')::date = ${len(params)})"
 
-    query += " ORDER BY start_time DESC LIMIT 15;"
-    rows = await supabase_db.fetch_all(query, *params)
+        query += " ORDER BY start_time DESC LIMIT 15;"
+        rows = await supabase_db.fetch_all(query, *params)
 
     alerts = []
     proof_images = []
@@ -1372,23 +1584,27 @@ async def get_cattle_activity_history(
     Retrieve daily activity history including feeding, resting, grazing duration, and camera evidence for cattle or workers.
     """
     f_id = await _resolve_farm_id(farm_id)
-    query = """
-        SELECT activity_id, cattle_id, worker_id, activity_type, detection_date,
-               start_time, end_time, activity_duration, eating_duration_sec, resting_duration_sec,
-               confidence_score, description, camera_id, captured_image_storage_path
-        FROM public.farm_activities
-        WHERE farm_id::text = $1
-    """
-    params = [f_id]
-    if cattle_id and cattle_id.strip():
-        params.append(f"%{cattle_id.strip()}%")
-        query += f" AND (cattle_id ILIKE ${len(params)} OR description ILIKE ${len(params)})"
-    if activity_type and activity_type != "all":
-        params.append(activity_type.strip())
-        query += f" AND activity_type = ${len(params)}"
+    rows = []
+    if await _has_public_table("farm_activities"):
+        query = """
+            SELECT activity_id, cattle_id, worker_id, activity_type, detection_date,
+                   start_time, end_time, activity_duration, eating_duration_sec, resting_duration_sec,
+                   confidence_score, description, camera_id, captured_image_storage_path
+            FROM public.farm_activities
+            WHERE farm_id::text = $1
+        """
+        params: List[Any] = [f_id]
+        if cattle_id and cattle_id.strip():
+            cands = [c.upper() for c in _normalize_erp_cow_id(cattle_id.strip())]
+            params.append(cands)
+            params.append(f"%{cattle_id.strip()}%")
+            query += f" AND (UPPER(TRIM(COALESCE(cattle_id, ''))) = ANY(${len(params) - 1}::text[]) OR cattle_id ILIKE ${len(params)} OR description ILIKE ${len(params)})"
+        if activity_type and activity_type != "all":
+            params.append(activity_type.strip())
+            query += f" AND activity_type = ${len(params)}"
 
-    query += " ORDER BY start_time DESC LIMIT 20;"
-    rows = await supabase_db.fetch_all(query, *params)
+        query += " ORDER BY start_time DESC LIMIT 20;"
+        rows = await supabase_db.fetch_all(query, *params)
 
     activities = []
     proof_images = []
@@ -1447,11 +1663,12 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
     try:
         breeds = await supabase_db.fetch_all(
             """
-            SELECT breed, COUNT(*) as count, 
-                   ROUND(AVG(COALESCE(weight, 400.0))::numeric, 1) as avg_weight_kg
-            FROM public.cattles
-            WHERE (farm_id::text = $1 OR $1 = '')
-            GROUP BY breed
+            SELECT COALESCE(b.type, 'Unknown') AS breed, COUNT(*) as count,
+                   ROUND(AVG(COALESCE(c.weight, 400.0))::numeric, 1) as avg_weight_kg
+            FROM public.cattles c
+            LEFT JOIN public.breed b ON c.breed = b.id
+            WHERE (c.farm_id::text = $1 OR $1 = '')
+            GROUP BY COALESCE(b.type, 'Unknown')
             ORDER BY count DESC;
             """,
             f_id,
@@ -1459,19 +1676,19 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
     except Exception:
         breeds = []
 
-    total_cows = sum(int(b.get("count", 0)) for b in breeds) if breeds else 24
+    total_cows = sum(int(b.get("count", 0)) for b in breeds) if breeds else 0
     overall_bcs = 3.2
     overall_weight = (
         round(sum(float(b.get("avg_weight_kg", 400.0)) * int(b.get("count", 1)) for b in breeds) / total_cows, 1)
         if total_cows and breeds
-        else 415.0
+        else 0.0
     )
 
     cameras = []
     try:
         cam_rows = await supabase_db.fetch_all(
             """
-            SELECT id, camera_name, is_active
+            SELECT id, camera_name
             FROM public.cctv_cameras
             WHERE (farm_id::text = $1 OR $1 = '');
             """,
@@ -1485,7 +1702,7 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
     try:
         worker_rows = await supabase_db.fetch_all(
             """
-            SELECT id as worker_id, name, role
+            SELECT id as worker_id, employee_name AS name, role
             FROM public.employees
             WHERE (farm_id::text = $1 OR $1 = '');
             """,
@@ -1496,7 +1713,7 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
         workers = []
 
     return {
-        "source": "Supabase public.cattle, public.cameras, public.workers",
+        "source": "Supabase public.cattles, public.cctv_cameras, public.employees",
         "farm_id": f_id,
         "total_registered_cattle": total_cows,
         "average_bcs_score": overall_bcs,
@@ -1515,7 +1732,7 @@ async def get_single_day_cattle_graphical_analytics(
 ) -> Dict[str, Any]:
     """
     Retrieve single-day (e.g., yesterday or today) cattle detection data, individual cow event counts,
-    and breeds monitored from public.farm_activities in Supabase.
+    and breeds monitored from Supabase.
     """
     f_id = await _resolve_farm_id(farm_id)
     now_ist = datetime.datetime.now(IST)
@@ -1527,24 +1744,26 @@ async def get_single_day_cattle_graphical_analytics(
     date_label = selected_date.strftime("%d %b %Y")
     day_name = "Today" if is_today else "Yesterday"
 
-    rows = await supabase_db.fetch_all(
-        """
-        SELECT 
-            cattle_id,
-            breed,
-            activity_type,
-            camera_id,
-            confidence_score,
-            start_time,
-            description
-        FROM public.farm_activities
-        WHERE farm_id::text = $1
-          AND (start_time AT TIME ZONE 'Asia/Kolkata')::date = $2::date
-        ORDER BY start_time ASC;
-        """,
-        f_id,
-        selected_date,
-    )
+    rows = []
+    if await _has_public_table("farm_activities"):
+        rows = await supabase_db.fetch_all(
+            """
+            SELECT
+                cattle_id,
+                breed,
+                activity_type,
+                camera_id,
+                confidence_score,
+                start_time,
+                description
+            FROM public.farm_activities
+            WHERE farm_id::text = $1
+              AND (start_time AT TIME ZONE 'Asia/Kolkata')::date = $2::date
+            ORDER BY start_time ASC;
+            """,
+            f_id,
+            selected_date,
+        )
 
     total_events = len(rows)
     cow_stats = {}
@@ -1578,7 +1797,7 @@ async def get_single_day_cattle_graphical_analytics(
     unique_cows_cnt = len(sorted_cows)
 
     return {
-        "source": "Supabase public.farm_activities Ground Truth",
+        "source": "Supabase Ground Truth",
         "farm_id": f_id,
         "target_date": str(selected_date),
         "day_name": day_name,
@@ -1610,23 +1829,24 @@ async def get_cattle_count_analytics(farm_id: Optional[str] = None, days: int = 
         total_reg = 0
 
     timeline_rows = []
-    try:
-        timeline_rows = await supabase_db.fetch_all(
-            """
-            SELECT 
-                (start_time AT TIME ZONE 'Asia/Kolkata')::date as day,
-                COUNT(DISTINCT cattle_id) as cattle_count,
-                COUNT(*) as total_events,
-                SUM(CASE WHEN activity_type = 'estrus_detected' THEN 1 ELSE 0 END) as estrus_events
-            FROM public.farm_activities
-            WHERE farm_id::text = $1
-            GROUP BY (start_time AT TIME ZONE 'Asia/Kolkata')::date
-            ORDER BY (start_time AT TIME ZONE 'Asia/Kolkata')::date ASC;
-            """,
-            f_id,
-        )
-    except Exception:
-        timeline_rows = []
+    if await _has_public_table("farm_activities"):
+        try:
+            timeline_rows = await supabase_db.fetch_all(
+                """
+                SELECT
+                    (start_time AT TIME ZONE 'Asia/Kolkata')::date as day,
+                    COUNT(DISTINCT cattle_id) as cattle_count,
+                    COUNT(*) as total_events,
+                    SUM(CASE WHEN activity_type = 'estrus_detected' THEN 1 ELSE 0 END) as estrus_events
+                FROM public.farm_activities
+                WHERE farm_id::text = $1
+                GROUP BY (start_time AT TIME ZONE 'Asia/Kolkata')::date
+                ORDER BY (start_time AT TIME ZONE 'Asia/Kolkata')::date ASC;
+                """,
+                f_id,
+            )
+        except Exception:
+            timeline_rows = []
 
     daily_points = []
     labels = []
@@ -1660,7 +1880,7 @@ async def get_cattle_count_analytics(farm_id: Optional[str] = None, days: int = 
     avg_val = round(sum(values) / len(values), 1) if values else 0.0
 
     return {
-        "source": "Supabase public.farm_activities & public.cattle Ground Truth",
+        "source": "Supabase public.cattles Ground Truth",
         "farm_id": f_id,
         "days_analyzed": len(labels),
         "total_registered_herd": total_reg,
@@ -1676,45 +1896,61 @@ async def get_cattle_count_analytics(farm_id: Optional[str] = None, days: int = 
 
 async def get_sick_cattle_and_health_warnings(farm_id: Optional[str] = None) -> Dict[str, Any]:
     """
-    Query all sick cattle and biometrics health warnings:
-    Checks for animals with disease_status != 'Healthy' OR bcs_score < 2.5 OR bcs_score > 4.5.
+    DEF-03: Query cattle with low Body Condition Score strictly below 2.5 (bcs_score < 2.5)
+    using each cow's latest BCS test record, scoped to farm_id.
     """
     f_id = await _resolve_farm_id(farm_id)
     warnings = []
     proof_images = []
 
     try:
-        # Authentic query: join cattles with bcs_tests
         sick_cows = await supabase_db.fetch_all(
             """
-            SELECT c.id as db_id, c.cattle_tag_no, c.name,
-                   b.bcs_score, b.condition_status, b.body_condition_status,
-                   b.estimated_body_weight, b.created_at as last_seen,
-                   c.top_view as captured_image_storage_path
+            SELECT c.id AS db_id,
+                   c.cattle_tag_no,
+                   c.name,
+                   latest.bcs_score,
+                   latest.condition_status,
+                   latest.body_condition_status,
+                   latest.estimated_body_weight,
+                   latest.created_at AS last_seen,
+                   c.top_view AS captured_image_storage_path
             FROM public.cattles c
-            LEFT JOIN public.bcs_tests b ON b.cattle_id = c.id
-            WHERE (b.body_condition_status != 'Healthy' OR b.bcs_score < 2.5 OR b.bcs_score > 4.5)
-            ORDER BY c.id ASC;
-            """
+            INNER JOIN LATERAL (
+                SELECT bcs_score,
+                       condition_status,
+                       body_condition_status,
+                       estimated_body_weight,
+                       created_at
+                FROM public.bcs_tests
+                WHERE cattle_id = c.id
+                  AND bcs_score IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+            ) latest ON TRUE
+            WHERE (c.farm_id::text = $1 OR $1 = '')
+              AND latest.bcs_score < 2.5
+            ORDER BY latest.bcs_score ASC, c.id ASC;
+            """,
+            f_id,
         )
     except Exception as e:
-        logger.warning(f"Error querying sick cattle from Supabase: {e}")
+        logger.warning(f"Error querying low-BCS cattle from Supabase: {e}")
         sick_cows = []
 
     for c in sick_cows:
-        cid = str(c.get("cattle_tag_no") or c.get("db_id") or "1004")
+        if c.get("bcs_score") is None:
+            continue
+        bcs = round(float(c["bcs_score"]), 2)
+        if bcs >= 2.5:
+            continue
+
+        cid = str(c.get("cattle_tag_no") or c.get("db_id"))
         name = c.get("name") or f"Cow #{cid}"
-        d_status = c.get("body_condition_status") or c.get("condition_status") or "Health Check Required"
-        bcs = float(c.get("bcs_score") or 2.4)
+        d_status = c.get("body_condition_status") or c.get("condition_status") or "Low BCS"
         img_p = c.get("captured_image_storage_path")
 
-        reasons = []
-        if d_status and d_status.lower() != "healthy":
-            reasons.append(f"Condition: {d_status}")
-        if bcs < 2.5:
-            reasons.append(f"Low Body Condition (BCS {bcs}/5.0 - Needs nutritional boost)")
-        elif bcs > 4.5:
-            reasons.append(f"Over-Conditioned / Obese (BCS {bcs}/5.0)")
+        reasons = [f"Low Body Condition (BCS {bcs}/5.0 - Needs nutritional boost)"]
 
         item = {
             "cattle_id": cid,
@@ -1735,7 +1971,7 @@ async def get_sick_cattle_and_health_warnings(farm_id: Optional[str] = None) -> 
                     "camera_id": "CAM01",
                     "time": item["last_seen"],
                     "confidence": "92%",
-                    "description": f"Health warning alert: {', '.join(reasons)}",
+                    "description": f"Low BCS alert: {', '.join(reasons)}",
                     "image_url": f"/api/media/image?path={img_p}",
                 }
             )
@@ -1745,7 +1981,7 @@ async def get_sick_cattle_and_health_warnings(farm_id: Optional[str] = None) -> 
         "farm_id": f_id,
         "total_health_warnings": len(warnings),
         "sick_cattle": warnings,
-        "recommended_action": "Check nutrition, body condition score, and consult your veterinarian for specialized care if required.",
+        "recommended_action": "Provide targeted nutritional supplementation (e.g., MooPoshaq) for cattle with BCS < 2.5 and consult your veterinarian if needed.",
         "proof_images": proof_images,
     }
 
@@ -1770,8 +2006,9 @@ async def get_milk_yield_records(
         """
         SELECT table_schema, table_name
         FROM information_schema.tables
-        WHERE table_name = 'milk_records'
+        WHERE table_name IN ('milk_records', 'milk_production')
           AND table_schema NOT IN ('pg_catalog', 'information_schema')
+        ORDER BY CASE WHEN table_name = 'milk_records' THEN 0 ELSE 1 END
         LIMIT 1
         """
     )
@@ -1922,7 +2159,7 @@ async def get_warehouse_inventory(
         FROM information_schema.tables
         WHERE table_name ILIKE '%inventory%'
           AND table_schema NOT IN ('pg_catalog', 'information_schema')
-        ORDER BY CASE WHEN table_name = 'warehouse_inventory' THEN 0 ELSE 1 END
+        ORDER BY CASE WHEN table_name = 'inventory_items' THEN 0 WHEN table_name = 'warehouse_inventory' THEN 1 ELSE 2 END
         LIMIT 1
         """
     )
@@ -1954,7 +2191,7 @@ async def get_warehouse_inventory(
             logger.warning(f"Error querying {fq_tbl}: {e}")
 
     return {
-        "source": "Supabase ERP (warehouse_inventory)",
+        "source": "Supabase ERP (inventory_items)",
         "farm_id": f_id,
         "total_items": 0,
         "inventory": [],
@@ -2426,7 +2663,17 @@ async def get_compliance_audit_report(
                 )
         else:
             select_cols = [
-                col for col in ("cattle_id", "cattle_tag_no", "id", "name", "breed", "disease_status", "bcs_score", "last_seen")
+                col
+                for col in (
+                    "cattle_id",
+                    "cattle_tag_no",
+                    "id",
+                    "name",
+                    "breed",
+                    "disease_status",
+                    "bcs_score",
+                    "last_seen",
+                )
                 if col in c_cols
             ] or ["*"]
             if "farm_id" in c_cols and f_id:
@@ -2530,15 +2777,26 @@ async def get_compliance_audit_report(
 FARM_TOOLS = {
     "get_cattle_profile": {
         "function": get_cattle_profile,
-        "description": "Fetch detailed profile, breed, Body Condition Score (BCS), estimated weight, height, and disease status for a specific cow ID or all cattle.",
+        "description": "Fetch detailed profile, breed, Body Condition Score (BCS), estimated weight, and health status for a specific cow tag or ID (e.g., '1004', '1012', 'COW001', 'COW003') or all cattle.",
         "parameters": {
             "type": "object",
             "properties": {
                 "cattle_id": {
                     "type": "string",
-                    "description": "The unique cow identifier, e.g., 'COW001', 'COW003', or null for all cattle.",
+                    "description": "The cow tag number or unique identifier, e.g., '1004', '1012', 'COW001', 'COW003', or null for all cattle.",
                 },
                 "farm_id": {"type": "string", "description": "Farm ID (optional)"},
+            },
+        },
+    },
+    "get_recent_bcs_records": {
+        "function": get_recent_bcs_records,
+        "description": "Get recent BCS test/analytics records when a user asks generally about recent BCS records without naming a single cattle tag.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "farm_id": {"type": "string", "description": "Farm ID (optional)"},
+                "limit": {"type": "integer", "description": "Maximum number of recent records to return."},
             },
         },
     },
@@ -2562,7 +2820,7 @@ FARM_TOOLS = {
         "parameters": {
             "type": "object",
             "properties": {
-                "cattle_id": {"type": "string", "description": "Cow identifier e.g. 'COW003'"},
+                "cattle_id": {"type": "string", "description": "Cow identifier e.g. 'COW003' or '1004'"},
                 "activity_type": {
                     "type": "string",
                     "enum": ["all", "feeding_activity", "resting_activity", "estrus_detected", "disease_suspected", "worker_entry"],
@@ -2606,7 +2864,7 @@ FARM_TOOLS = {
     },
     "get_sick_cattle_and_health_warnings": {
         "function": get_sick_cattle_and_health_warnings,
-        "description": "Query sick cattle, diseases (e.g. Lumpy Skin Disease), and extreme BCS warnings (<2.0 or >4.5).",
+        "description": "Query cattle with low Body Condition Score strictly below 2.5 (BCS < 2.5) from their latest BCS assessment.",
         "parameters": {
             "type": "object",
             "properties": {
