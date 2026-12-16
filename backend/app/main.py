@@ -251,9 +251,27 @@ async def get_media_image(path: str = Query(...)):
 
 
 @app.get("/api/farm/overview")
-async def get_farm_overview_endpoint(farm_id: Optional[str] = Query(None)):
+async def get_farm_overview_endpoint(
+    http_req: Request,
+    farm_id: Optional[str] = Query(None),
+    uid: Optional[str] = Query(None),
+    user_id: Optional[str] = Query(None),
+):
+    extracted_uid = extract_uid_from_request(http_req, explicit_uid=uid, explicit_user_id=user_id)
+    auth_ctx = await resolve_user_farm(
+        uid=extracted_uid,
+        explicit_farm_id=farm_id,
+        require_authenticated=True,
+    )
+    if auth_ctx.get("error") or not auth_ctx.get("authenticated", False) or not auth_ctx.get("farm_id"):
+        raise HTTPException(
+            status_code=401,
+            detail=auth_ctx.get("error") or "Unauthorized: valid authentication required.",
+        )
+
+    effective_farm_id = auth_ctx["farm_id"]
     try:
-        overview = await fetch_farm_overview(farm_id)
+        overview = await fetch_farm_overview(effective_farm_id)
         return overview
     except Exception as e:
         logger.error(f"[API] Error in get_farm_overview: {e}")
@@ -503,6 +521,8 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
             farm_id=effective_farm_id,
             detected_language=detected_lang
         )
+        if tool_meta and tool_meta.get("language"):
+            detected_lang = tool_meta["language"]
     except Exception as e:
         logger.error(f"[ChatText] Error processing user message: {e}", exc_info=True)
         if detected_lang in {"ta", "tamil"}:
@@ -526,15 +546,19 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
         detected_language=detected_lang
     )
 
-    clean_speech = tts_engine.clean_text(response_text)
-    clean_speech_snippet = clean_speech[:350].strip()
-    encoded_query = urllib.parse.quote_plus(clean_speech_snippet)
+    clean_speech = tts_engine.clean_text(response_text).strip()
+    url_speech_text = (
+        clean_speech[:1800].rsplit(" ", 1)[0].strip()
+        if len(clean_speech) > 1800 and " " in clean_speech[:1800]
+        else clean_speech
+    )
+    encoded_query = urllib.parse.quote_plus(url_speech_text)
     base_url = str(http_req.base_url).rstrip("/")
     audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
 
     audio_b64 = None
     if request.return_audio_base64 and clean_speech:
-        tts_res = await tts_engine.synthesize(clean_speech_snippet, detected_lang)
+        tts_res = await tts_engine.synthesize(clean_speech, detected_lang)
         audio_b64 = tts_res.get("audio_base64")
 
     return ChatResponse(
@@ -636,6 +660,8 @@ async def chat_audio_upload_endpoint(
             farm_id=effective_farm_id,
             detected_language=detected_lang
         )
+        if tool_meta and tool_meta.get("language"):
+            detected_lang = tool_meta["language"]
     except Exception as e:
         logger.error(f"[ChatAudio] Error processing user message: {e}", exc_info=True)
         if detected_lang in {"ta", "tamil"}:
@@ -659,15 +685,19 @@ async def chat_audio_upload_endpoint(
         detected_language=detected_lang
     )
 
-    clean_speech = tts_engine.clean_text(response_text)
-    clean_speech_snippet = clean_speech[:350].strip()
-    encoded_query = urllib.parse.quote_plus(clean_speech_snippet)
+    clean_speech = tts_engine.clean_text(response_text).strip()
+    url_speech_text = (
+        clean_speech[:1800].rsplit(" ", 1)[0].strip()
+        if len(clean_speech) > 1800 and " " in clean_speech[:1800]
+        else clean_speech
+    )
+    encoded_query = urllib.parse.quote_plus(url_speech_text)
     base_url = str(http_req.base_url).rstrip("/")
     audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
 
     audio_b64 = None
     if return_audio_base64 and clean_speech:
-        tts_res = await tts_engine.synthesize(clean_speech_snippet, detected_lang)
+        tts_res = await tts_engine.synthesize(clean_speech, detected_lang)
         audio_b64 = tts_res.get("audio_base64")
 
     return {

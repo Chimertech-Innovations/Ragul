@@ -8,6 +8,7 @@ from .database.supabase_client import supabase_db
 
 logger = logging.getLogger("ragul_auth")
 
+
 def _decode_jwt_payload_safe(token: str) -> Optional[Dict[str, Any]]:
     """Safely decodes JWT payload using standard Python base64 & json (zero third-party dependencies)."""
     try:
@@ -23,12 +24,14 @@ def _decode_jwt_payload_safe(token: str) -> Optional[Dict[str, Any]]:
         logger.debug(f"[Auth] Standard JWT payload decode notice: {e}")
     return None
 
+
 def _is_valid_id(val: Any) -> bool:
     """Filters out empty values and Swagger UI's auto-generated 'string' dummy placeholders."""
     if not val:
         return False
     s = str(val).strip()
     return bool(s and s.lower() not in ("string", "null", "undefined", "none", "optional", "empty"))
+
 
 def extract_uid_from_request(
     request: Request,
@@ -79,7 +82,8 @@ def extract_uid_from_request(
 
 async def resolve_user_farm(
     uid: Optional[str] = None,
-    explicit_farm_id: Optional[str] = None
+    explicit_farm_id: Optional[str] = None,
+    require_authenticated: bool = False,
 ) -> Dict[str, Any]:
     """
     Resolves the authentic user and their assigned farm data from Supabase:
@@ -87,8 +91,8 @@ async def resolve_user_farm(
        - Queries public.users for the matching user record (by uid or integer id)
        - Queries public.farms for the farm owned by that user (user_id = users.id)
        - If user not found, returns clear unauthenticated error (no silent fallback).
-    2. If explicit farm_id is provided, checks public.farms directly (for guest/demo access).
-    3. If neither is provided, returns clear authentication required error.
+    2. If explicit farm_id is provided and require_authenticated is False, checks public.farms directly (for guest/demo access).
+    3. If neither is provided (or require_authenticated is True without a valid UID), returns clear authentication required error.
     """
     # 1. Resolve by authentic UID
     if _is_valid_id(uid):
@@ -126,13 +130,30 @@ async def resolve_user_farm(
                 user["id"]
             )
             if farm:
-                logger.info(f"[Auth] UID '{clean_uid}' authenticated -> User '{user.get('name')}', Farm '{farm.get('farm_name')}' (ID: {farm.get('farm_id')})")
+                resolved_fid = str(farm.get("farm_id"))
+                if _is_valid_id(explicit_farm_id) and str(explicit_farm_id).strip() != resolved_fid:
+                    logger.warning(
+                        f"[Auth] UID '{clean_uid}' requested unauthorized farm_id '{explicit_farm_id}' (owns '{resolved_fid}')"
+                    )
+                    return {
+                        "authenticated": False,
+                        "uid": user.get("uid") or clean_uid,
+                        "user_id": user.get("id"),
+                        "user_name": user.get("name") or "Farmer",
+                        "farm_id": None,
+                        "farm_name": None,
+                        "error": f"Unauthorized: User '{user.get('name')}' does not have access to farm '{explicit_farm_id}'."
+                    }
+
+                logger.info(
+                    f"[Auth] UID '{clean_uid}' authenticated -> User '{user.get('name')}', Farm '{farm.get('farm_name')}' (ID: {resolved_fid})"
+                )
                 return {
                     "authenticated": True,
                     "uid": user.get("uid") or clean_uid,
                     "user_id": user.get("id"),
                     "user_name": user.get("name") or "Farmer",
-                    "farm_id": str(farm.get("farm_id")),
+                    "farm_id": resolved_fid,
                     "farm_name": farm.get("farm_name", "Registered Farm"),
                     "location": f"{farm.get('district', '')}, {farm.get('state', '')}".strip(", ")
                 }
@@ -154,6 +175,17 @@ async def resolve_user_farm(
                 "authenticated": False,
                 "error": f"Database error resolving user UID: {str(e)}"
             }
+
+    if require_authenticated:
+        return {
+            "authenticated": False,
+            "uid": None,
+            "user_id": None,
+            "user_name": None,
+            "farm_id": None,
+            "farm_name": None,
+            "error": "Authentication required: Please provide a valid Supabase Auth Bearer token or 'uid'."
+        }
 
     # 2. Resolve by explicit farm_id (Direct testing or guest farm access)
     if _is_valid_id(explicit_farm_id):
