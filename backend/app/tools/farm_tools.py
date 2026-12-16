@@ -111,14 +111,24 @@ async def _has_public_table(table_name: str) -> bool:
 # ----------------- DIRECT SUPABASE AGENTIC TOOLS ----------------- #
 
 
-async def get_recent_bcs_records(farm_id: Optional[str] = None, limit: int = 25) -> Dict[str, Any]:
+async def get_recent_bcs_records(
+    farm_id: Optional[str] = None,
+    limit: int = 25,
+    max_bcs: Optional[float] = None,
+    low_bcs_only: bool = False,
+) -> Dict[str, Any]:
     """Retrieves recent BCS records from public.bcs_tests (with fallback to public.pashux_cattle_analytics)."""
     f_id = await _resolve_farm_id(farm_id)
+    cutoff = 2.5 if (low_bcs_only and max_bcs is None) else max_bcs
     params: List[Any] = []
-    farm_clause = ""
+    conditions: List[str] = []
     if f_id:
         params.append(f_id)
-        farm_clause = "WHERE c.farm_id::text = $1"
+        conditions.append(f"c.farm_id::text = ${len(params)}")
+    if cutoff is not None:
+        params.append(float(cutoff))
+        conditions.append(f"bt.bcs_score < ${len(params)}")
+    farm_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     params.append(limit)
 
     rows = []
@@ -146,8 +156,14 @@ async def get_recent_bcs_records(farm_id: Optional[str] = None, limit: int = 25)
 
     if not rows and f_id:
         try:
+            fb_conds: List[str] = ["bt.bcs_score IS NOT NULL"]
+            sql_params: List[Any] = []
+            if cutoff is not None:
+                sql_params.append(float(cutoff))
+                fb_conds.append(f"bt.bcs_score < ${len(sql_params)}")
+            sql_params.append(limit)
             rows = await supabase_db.fetch_all(
-                """
+                f"""
                 SELECT
                     c.id AS cattle_db_id,
                     c.cattle_tag_no,
@@ -158,11 +174,11 @@ async def get_recent_bcs_records(farm_id: Optional[str] = None, limit: int = 25)
                 FROM public.bcs_tests bt
                 JOIN public.cattles c ON c.id = bt.cattle_id
                 LEFT JOIN public.breed b ON c.breed = b.id
-                WHERE bt.bcs_score IS NOT NULL
+                WHERE {' AND '.join(fb_conds)}
                 ORDER BY bt.created_at DESC NULLS LAST, bt.id DESC
-                LIMIT $1
+                LIMIT ${len(sql_params)}
                 """,
-                limit,
+                *sql_params,
             )
         except Exception as e:
             logger.warning(f"[get_recent_bcs_records] Fallback query failed: {e}")
@@ -176,10 +192,10 @@ async def get_recent_bcs_records(farm_id: Optional[str] = None, limit: int = 25)
             "recorded_at": str(r["recorded_at"]) if r.get("recorded_at") is not None else None,
         }
         for r in (rows or [])
-        if r.get("bcs_score") is not None
+        if r.get("bcs_score") is not None and (cutoff is None or float(r["bcs_score"]) < float(cutoff))
     ]
 
-    if not records:
+    if not records and cutoff is None:
         try:
             a_rows = await supabase_db.fetch_all(
                 """
@@ -216,6 +232,7 @@ async def get_recent_bcs_records(farm_id: Optional[str] = None, limit: int = 25)
     return {
         "source": "Supabase public.bcs_tests & public.pashux_cattle_analytics",
         "farm_id": f_id,
+        "max_bcs_applied": cutoff,
         "has_bcs_records": len(records) > 0,
         "record_count": len(records),
         "recent_bcs_records": records,
@@ -606,12 +623,12 @@ async def get_estrus_and_heat_alerts(
         "recommended_products": [
             {
                 "name": "Chimertech Visual AI Insemination Gun with HD Camera",
-                "url": "https://chimertech.shop",
+                "url": "[https://chimertech.shop](https://chimertech.shop)",
                 "purpose": "Visual cervical examination and precise non-traumatic artificial insemination",
             },
             {
                 "name": "Chimertech Smart Bovine Estrus Detection Kit",
-                "url": "https://chimertech.shop",
+                "url": "[https://chimertech.shop](https://chimertech.shop)",
                 "purpose": "Automated standing heat detection and tracking the optimal 12-18 hour insemination window",
             },
         ],
@@ -1139,7 +1156,7 @@ async def veterinary_and_products_rag(query: str, farm_id: Optional[str] = None)
         "prevention_tips": results.get("prevention_tips", []),
         "recommended_products": products,
         "recommended_product": top_prod,
-        "store_url": results.get("store_url", "https://chimertech.shop/"),
+        "store_url": results.get("store_url", "[https://chimertech.shop/](https://chimertech.shop/)"),
         "clinical_advice": advice,
     }
 
@@ -2797,6 +2814,8 @@ FARM_TOOLS = {
             "properties": {
                 "farm_id": {"type": "string", "description": "Farm ID (optional)"},
                 "limit": {"type": "integer", "description": "Maximum number of recent records to return."},
+                "max_bcs": {"type": "number", "description": "Optional maximum BCS cutoff (strictly less than max_bcs)."},
+                "low_bcs_only": {"type": "boolean", "description": "When true, restricts records to BCS < 2.5."},
             },
         },
     },

@@ -16,6 +16,27 @@ IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 _LEAKED_NOTE_RE = re.compile(r"\(\s*no\s+emoji[^)]*\)", flags=re.IGNORECASE)
 _CATTLE_TAG_RE = re.compile(r"\b(?:cow|cattle|tag)?\s*#?\s*(COW\d+|\d{2,6})\b", flags=re.IGNORECASE)
 _BCS_QUERY_RE = re.compile(r"\b(bcs|body\s*condition|melinja|melinju|udambu|thin|lean)\b", flags=re.IGNORECASE)
+_LOW_BCS_OVERRIDE_RE = re.compile(
+    r"(?:"
+    r"low[\s_-]*bcs|bcs[\s_-]*(?:<|less\s+than|below|under)\s*2\.?5|"
+    r"under[\s_-]*conditioned|underconditioned|sick|health[\s_-]*warning[s]?|"
+    r"kammiya|kammi|kuraivu|kuraiva|thin\s+cow[s]?|thin\s+cattle|lean|malnourished|weak"
+    r")",
+    re.IGNORECASE,
+)
+
+_TANGLISH_MARKERS = {
+    "vanakkam", "epdi", "eppadi", "irukinga", "irukka", "irukku", "irukanga",
+    "sollunga", "sollu", "enna", "entha", "paal", "maadu", "maadugal",
+    "kudunga", "pannunga", "nalla", "inaiku", "inniku", "kammiya", "kammi",
+    "kuraivu", "evlo", "evvalavu", "theevanam", "illa", "la", "oda", "ku",
+    "unga", "romba", "konjam",
+}
+
+_HINGLISH_MARKERS = {
+    "kya", "kaise", "kitna", "kitni", "hai", "hain", "gaay", "doodh",
+    "kam", "batao", "bataiye", "aaj", "nahi",
+}
 
 INVENTORY_KEYWORDS = (
     "warehouse",
@@ -42,6 +63,75 @@ def _extract_cattle_tag(text: str) -> Optional[str]:
     """Extracts a specific numeric tag (e.g. 1004, 1012) or prefixed cow ID (e.g. COW1004)."""
     match = _CATTLE_TAG_RE.search(text or "")
     return match.group(1) if match else None
+
+
+def _normalize_language(user_text: str, detected_language: Optional[str] = None) -> str:
+    """Normalizes language code to 'ta', 'tanglish', 'hi', 'hinglish', or 'en'."""
+    raw = (detected_language or "").strip().lower()
+    if raw in {"ta", "tamil"}:
+        return "ta"
+    if raw == "tanglish":
+        return "tanglish"
+    if raw in {"hi", "hindi"}:
+        return "hi"
+    if raw == "hinglish":
+        return "hinglish"
+
+    if any("\u0B80" <= ch <= "\u0BFF" for ch in user_text):
+        return "ta"
+    if any("\u0900" <= ch <= "\u097F" for ch in user_text):
+        return "hi"
+
+    tokens = set(re.findall(r"[a-zA-Z]+", user_text.lower()))
+    if tokens & _TANGLISH_MARKERS:
+        return "tanglish"
+    if tokens & _HINGLISH_MARKERS:
+        return "hinglish"
+    return "en"
+
+
+def _matches_target_language(text: str, lang: str) -> bool:
+    """Verifies non-English responses contain expected script or language markers."""
+    if not text or not text.strip():
+        return False
+    if lang == "en":
+        return True
+    if lang == "ta":
+        return sum(1 for ch in text if "\u0B80" <= ch <= "\u0BFF") >= 8
+    if lang == "hi":
+        return sum(1 for ch in text if "\u0900" <= ch <= "\u097F") >= 8
+    if lang == "tanglish":
+        return len(set(re.findall(r"[a-zA-Z]+", text.lower())) & _TANGLISH_MARKERS) >= 2
+    if lang == "hinglish":
+        return len(set(re.findall(r"[a-zA-Z]+", text.lower())) & _HINGLISH_MARKERS) >= 2
+    return True
+
+
+def _filter_strict_low_bcs_result(tool_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Enforces strict BCS < 2.5 across returned cattle and BCS record arrays."""
+    cleaned = dict(tool_result)
+    for key in ("sick_cattle", "low_bcs_cattle", "recent_bcs_records", "records", "cattle"):
+        rows = cleaned.get(key)
+        if isinstance(rows, list):
+            kept: List[Any] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                score = row.get("bcs_score")
+                if score is not None:
+                    try:
+                        if float(score) >= 2.5:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                kept.append(row)
+            cleaned[key] = kept
+            if key == "sick_cattle":
+                cleaned["total_health_warnings"] = len(kept)
+            elif key == "recent_bcs_records":
+                cleaned["record_count"] = len(kept)
+                cleaned["has_bcs_records"] = len(kept) > 0
+    return cleaned
 
 
 class AgentRouter:
@@ -133,10 +223,11 @@ class AgentRouter:
         """
         user_text = self.normalize_dairy_phonetics(user_text)
 
-        lang = (detected_language or "").strip().lower()
-        if not lang or lang in {"auto", "all", "multilingual", "none", "null"}:
+        raw_lang = (detected_language or "").strip().lower()
+        if not raw_lang or raw_lang in {"auto", "all", "multilingual", "none", "null"}:
             from ..audio.stt import detect_language_from_text
-            lang = detect_language_from_text(user_text)
+            raw_lang = detect_language_from_text(user_text)
+        lang = _normalize_language(user_text, raw_lang)
 
         logger.info(f"[AgentRouter] User Input: '{user_text}' | Farm: {farm_id} | Language: '{lang}'")
 
@@ -148,6 +239,8 @@ class AgentRouter:
         if self._is_greeting_or_introduction(user_text):
             logger.info(f"[AgentRouter] User sent greeting: '{user_text}'. Responding with agent introduction.")
             greeting_text = self._generate_greeting_response(user_text)
+            if not _matches_target_language(greeting_text, lang):
+                greeting_text = self._fallback_tool_summary("greeting", {}, user_text, lang=lang)
             return greeting_text, {"executed": False, "tool": None, "language": lang}
 
         lower_u = user_text.lower()
@@ -239,6 +332,7 @@ class AgentRouter:
                     "proof_images": tool_result.get("proof_images", [])
                 }
 
+        low_bcs_intent = bool(_LOW_BCS_OVERRIDE_RE.search(user_text)) and not _extract_cattle_tag(user_text)
         messages = build_agent_messages(history, user_text, language=lang)
 
         assistant_msg, tool_calls = await llm_client.chat(
@@ -269,6 +363,16 @@ class AgentRouter:
                 ]
             tool_calls = filtered_calls
 
+        if low_bcs_intent and "get_sick_cattle_and_health_warnings" in FARM_TOOLS:
+            tool_calls = [
+                {
+                    "function": {
+                        "name": "get_sick_cattle_and_health_warnings",
+                        "arguments": {"farm_id": farm_id} if farm_id else {},
+                    }
+                }
+            ]
+
         if tool_calls and len(tool_calls) > 0:
             first_tool_call = tool_calls[0]
             function_data = first_tool_call.get("function", {})
@@ -291,12 +395,20 @@ class AgentRouter:
                     if extracted_tag:
                         clean_args["cattle_id"] = extracted_tag
 
-                # Q20 routing: if general/Tanglish BCS query has no specific cow tag and router targeted
-                # get_cattle_profile without a cattle_id, switch to get_recent_bcs_records
-                if tool_name == "get_cattle_profile" and _BCS_QUERY_RE.search(user_text) and not clean_args.get("cattle_id"):
+                # DEF-03 routing: low-BCS / underconditioned / sick / thin queries without a specific cow tag
+                # route strictly to get_sick_cattle_and_health_warnings (BCS < 2.5)
+                if low_bcs_intent and "get_sick_cattle_and_health_warnings" in FARM_TOOLS:
+                    tool_name = "get_sick_cattle_and_health_warnings"
+                    tool_spec = FARM_TOOLS["get_sick_cattle_and_health_warnings"]
+                    clean_args = {"farm_id": farm_id} if farm_id else {}
+                elif tool_name == "get_cattle_profile" and _BCS_QUERY_RE.search(user_text) and not clean_args.get("cattle_id"):
                     tool_name = "get_recent_bcs_records"
                     tool_spec = FARM_TOOLS.get("get_recent_bcs_records")
                     clean_args = {"farm_id": farm_id} if farm_id else {}
+
+                if tool_name == "get_recent_bcs_records" and low_bcs_intent:
+                    clean_args["low_bcs_only"] = True
+                    clean_args["max_bcs"] = 2.5
 
                 if tool_name == "veterinary_and_products_rag" and not clean_args.get("query"):
                     clean_args["query"] = user_text
@@ -332,6 +444,9 @@ class AgentRouter:
                 if not isinstance(tool_result, dict):
                     tool_result = {"data": tool_result}
 
+                if tool_name == "get_sick_cattle_and_health_warnings" or low_bcs_intent:
+                    tool_result = _filter_strict_low_bcs_result(tool_result)
+
                 proof_images = tool_result.get("proof_images", [])
 
                 lang_sys_prefix = ""
@@ -346,6 +461,11 @@ class AgentRouter:
                         "MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in pure HINDI.\n"
                         "All headings, bullet points, numbers, animal details, and veterinary recommendations MUST BE IN HINDI.\n"
                         "NEVER output pure English headings like 'Urgent Health Warnings' or 'Veterinary Action Plan'.\n\n"
+                    )
+                elif lang == "hinglish":
+                    lang_sys_prefix = (
+                        "MANDATORY LANGUAGE RULE: You MUST write your ENTIRE response in conversational HINGLISH (Hindi words written in Latin letters).\n"
+                        "NEVER output pure formal English.\n\n"
                     )
                 elif lang == "tanglish":
                     lang_sys_prefix = (
@@ -420,6 +540,8 @@ class AgentRouter:
                 synth_content = second_msg.get("content", "").strip() if second_msg else ""
                 if synth_content and "cannot connect" not in synth_content.lower() and "error" not in synth_content.lower() and "offline" not in synth_content.lower():
                     final_answer = self._clean_spoken_output(synth_content)
+                    if not _matches_target_language(final_answer, lang):
+                        final_answer = self._fallback_tool_summary(tool_name, tool_result, user_text, lang=lang)
                     return final_answer, {
                         "executed": True,
                         "tool": tool_name,
@@ -441,6 +563,8 @@ class AgentRouter:
 
         if not is_llm_error and content:
             final_clean = self._clean_spoken_output(content)
+            if not _matches_target_language(final_clean, lang):
+                final_clean = self._fallback_tool_summary("greeting", {}, user_text, lang=lang)
             return final_clean, {"executed": False, "tool": None, "language": lang}
 
         return await self._execute_offline_fallback(user_text, history, farm_id=farm_id, lang=lang)
@@ -609,23 +733,51 @@ class AgentRouter:
         )
 
     def _fallback_tool_summary(self, tool_name: str, data: Dict[str, Any], user_query: str, lang: Optional[str] = None) -> str:
-        """Lightweight structured bullet-point fallback formatter."""
-        lower_q = user_query.lower()
-        is_tamil = (lang in {"ta", "tamil"}) or any(ord(char) >= 0x0B80 and ord(char) <= 0x0BFF for char in user_query)
-        is_hindi = (lang in {"hi", "hindi"}) or any(ord(char) >= 0x0900 and ord(char) <= 0x097F for char in user_query)
-        is_tanglish = (lang == "tanglish") or any(w in lower_q for w in ["ku", "evvalavu", "evlo", "irukka", "irukku", "inaiku", "pannunga", "paal", "theevanam", "illa"])
+        """Lightweight structured bullet-point fallback formatter supporting EN, TA, Tanglish, HI, and Hinglish."""
+        eff_lang = _normalize_language(user_query, lang)
+        is_tamil = eff_lang == "ta"
+        is_hindi = eff_lang == "hi"
+        is_hinglish = eff_lang == "hinglish"
+        is_tanglish = eff_lang == "tanglish"
+
+        if tool_name == "greeting":
+            if is_tamil:
+                return "வணக்கம் ஐயா! நான் **ராகுல் (RAGUL)**, உங்கள் PashuX AI பண்ணை உதவியாளர். இன்று என்ன உதவி தேவை?"
+            if is_hindi:
+                return "नमस्ते सर! मैं **राहुल (RAGUL)** हूँ, आपका PashuX AI डेयरी फार्म सहायक। आज क्या मदद चाहिए?"
+            if is_hinglish:
+                return "Namaste Sir! Main **RAGUL** hoon, aapka PashuX AI Dairy Farm Supervisor. Aaj kya help chahiye?"
+            if is_tanglish:
+                return "Vanakkam Sir! Naan **RAGUL**, unga PashuX AI Farm Supervisor. Inaiku enna help venum sollunga?"
+            return "Hello Sir! I am **RAGUL**, your PashuX AI Dairy Farm Supervisor. How can I assist you today?"
 
         if tool_name == "get_recent_bcs_records":
             recs = data.get("recent_bcs_records") or []
             if not recs:
+                if is_tamil:
+                    return "ஐயா, தரவுத்தளத்தில் சமீபத்திய BCS பதிவுகள் எதுவும் கிடைக்கவில்லை."
+                if is_hindi:
+                    return "सर, डेटाबेस में हाल के कोई BCS रिकॉर्ड नहीं मिले।"
+                if is_hinglish:
+                    return "Sir, database mein koi recent BCS record nahi mila."
                 if is_tanglish:
                     return "Database-la recent BCS records edhuvum kidaikkala."
                 return "Sir, no recent BCS records were found in the database."
+            if is_tamil:
+                head = "ஐயா, சமீபத்திய BCS பதிவுகள்:\n\n"
+            elif is_hindi:
+                head = "सर, हाल के BCS रिकॉर्ड:\n\n"
+            elif is_hinglish:
+                head = "Sir, recent BCS records:\n\n"
+            elif is_tanglish:
+                head = "Sir, unga recent BCS records:\n\n"
+            else:
+                head = "Sir, here are the recent BCS records:\n\n"
             lines = [
                 f"• **{item.get('cattle_id')}**: BCS **{item.get('bcs_score')} / 5.0** (Recorded: **{item.get('recorded_at') or 'N/A'}**)"
                 for item in recs
             ]
-            return "Sir, here are the recent BCS records:\n\n" + "\n".join(lines)
+            return head + "\n".join(lines)
 
         if tool_name == "get_compliance_audit_report":
             return data.get("summary") or "Compliance audit completed."
@@ -633,23 +785,57 @@ class AgentRouter:
         if tool_name == "get_warehouse_inventory":
             inv = data.get("inventory", [])
             if not inv:
+                if is_tamil:
+                    return "ஐயா, கிடங்கு இருப்பில் தற்போது **0 பதிவு செய்யப்பட்ட பொருட்கள்** உள்ளன."
+                if is_hindi:
+                    return "सर, गोदाम स्टॉक में अभी **0 दर्ज आइटम** हैं।"
+                if is_tanglish:
+                    return "Sir, warehouse inventory-la ippo **0 recorded stock items** thaan irukku."
                 return "Sir, warehouse inventory currently has **0 recorded stock items** in the farm database."
+            if is_tamil:
+                head = "ஐயா, கிடங்கு தீவன இருப்பு விவரம்:\n\n"
+            elif is_hindi:
+                head = "सर, गोदाम फीड स्टॉक विवरण:\n\n"
+            elif is_hinglish:
+                head = "Sir, godown feed stock details:\n\n"
+            elif is_tanglish:
+                head = "Sir, godown feed stock details:\n\n"
+            else:
+                head = "Sir, here is the current warehouse feed inventory:\n\n"
             lines = [
-                f"• **{item.get('item_name', 'Feed Item')}**: **{item.get('quantity', 0)} {item.get('unit', 'kg')}** in warehouse"
+                f"• **{item.get('item_name', 'Feed Item')}**: **{item.get('quantity', 0)} {item.get('unit', 'kg')}**"
                 for item in inv
             ]
-            return "Sir, here is the current warehouse feed inventory:\n\n" + "\n".join(lines)
+            return head + "\n".join(lines)
 
         if tool_name == "get_milk_yield_records":
             recs = data.get("records", [])
             if not recs:
                 return f"Sir, no milk yield records found for **Cow {data.get('cattle_id', '')}**."
             r = recs[0]
+            if is_tamil:
+                return (
+                    f"ஐயா, **மாடு {r.get('cattle_id')}** பால் மகசூல் பதிவு (**{r.get('record_date')}**):\n\n"
+                    f"• **பால் அளவு:** **{r.get('yield_litres')} Litres**\n"
+                    f"• **நேரம்:** **{r.get('session')} session**"
+                )
             if is_hindi:
                 return (
                     f"सर, **गाय {r.get('cattle_id')}** का दूध रिकॉर्ड (**{r.get('record_date')}**):\n\n"
                     f"• **दूध उत्पादन:** **{r.get('yield_litres')} Litres**\n"
                     f"• **सत्र:** **{r.get('session')} session**"
+                )
+            if is_hinglish:
+                return (
+                    f"Sir, **Cow {r.get('cattle_id')}** ka milk record (**{r.get('record_date')}**):\n\n"
+                    f"• **Milk Yield:** **{r.get('yield_litres')} Litres**\n"
+                    f"• **Session:** **{r.get('session')} session**"
+                )
+            if is_tanglish:
+                return (
+                    f"Sir, **Cow {r.get('cattle_id')}** oda milk yield (**{r.get('record_date')}**):\n\n"
+                    f"• **Milk Yield:** **{r.get('yield_litres')} Litres**\n"
+                    f"• **Session:** **{r.get('session')} session**"
                 )
             return (
                 f"Sir, milk yield record for **{r.get('cattle_id')}** (**{r.get('record_date')}**):\n\n"
@@ -662,6 +848,21 @@ class AgentRouter:
             c_recs = data.get("calving_records", [])
             if b_recs:
                 b = b_recs[0]
+                if is_tamil:
+                    return (
+                        f"ஐயா, **மாடு {b.get('cattle_id')}** கடைசி சினைப்பருவ பதிவு **{b.get('breeding_date')}** அன்று "
+                        f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) மூலம் பதிவாகியுள்ளது."
+                    )
+                if is_hindi:
+                    return (
+                        f"सर, **गाय {b.get('cattle_id')}** का अंतिम ब्रीडिंग रिकॉर्ड **{b.get('breeding_date')}** को "
+                        f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) के साथ दर्ज है।"
+                    )
+                if is_hinglish:
+                    return (
+                        f"Sir, **Cow {b.get('cattle_id')}** ki last breeding **{b.get('breeding_date')}** ko "
+                        f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) se hui thi."
+                    )
                 if is_tanglish:
                     return (
                         f"Sir, **{b.get('cattle_id')}** oda kadaisi breeding **{b.get('breeding_date')}** anru "
@@ -692,6 +893,51 @@ class AgentRouter:
             wt_str = f"**{wt} kg**" if wt is not None else "**Not recorded**"
             last_seen = data.get("last_seen", "N/A")
 
+            if is_tamil:
+                return (
+                    f"ஐயா, **{cid}** மாட்டின் விவரம் மற்றும் BCS அறிக்கை:\n\n"
+                    f"**மாடு விவரம்:**\n"
+                    f"• **மாடு ID:** **{cid}**\n"
+                    f"• **இனம்:** **{breed}**\n"
+                    f"• **உடல்நிலை:** **{status}**\n"
+                    f"• **BCS மதிப்பெண்:** {bcs_str}\n"
+                    f"• **மதிப்பிடப்பட்ட எடை:** {wt_str}\n"
+                    f"• **கடைசியாகப் பார்த்த நேரம்:** **{last_seen}**"
+                )
+            if is_hindi:
+                return (
+                    f"सर, **{cid}** गाय का प्रोफ़ाइल और BCS रिपोर्ट:\n\n"
+                    f"**गाय विवरण:**\n"
+                    f"• **गाय ID:** **{cid}**\n"
+                    f"• **नस्ल:** **{breed}**\n"
+                    f"• **स्वास्थ्य स्थिति:** **{status}**\n"
+                    f"• **BCS स्कोर:** {bcs_str}\n"
+                    f"• **अनुमानित वजन:** {wt_str}\n"
+                    f"• **अंतिम अवलोकन:** **{last_seen}**"
+                )
+            if is_hinglish:
+                return (
+                    f"Sir, **{cid}** cow ka profile aur BCS report:\n\n"
+                    f"**Cattle Profile:**\n"
+                    f"• **Cattle ID:** **{cid}**\n"
+                    f"• **Breed:** **{breed}**\n"
+                    f"• **Health Status:** **{status}**\n"
+                    f"• **BCS Score:** {bcs_str}\n"
+                    f"• **Estimated Weight:** {wt_str}\n"
+                    f"• **Last Seen:** **{last_seen}**"
+                )
+            if is_tanglish:
+                return (
+                    f"Sir, **{cid}** maadu oda profile matrum BCS report:\n\n"
+                    f"**Maadu Details:**\n"
+                    f"• **Cattle ID:** **{cid}**\n"
+                    f"• **Breed:** **{breed}**\n"
+                    f"• **Health Status:** **{status}**\n"
+                    f"• **BCS Score:** {bcs_str}\n"
+                    f"• **Estimated Weight:** {wt_str}\n"
+                    f"• **Last Seen:** **{last_seen}**"
+                )
+
             return (
                 f"Sir, here is the profile and BCS report for **{cid}**:\n\n"
                 f"**Cattle Biometrics & Health Profile:**\n"
@@ -704,8 +950,12 @@ class AgentRouter:
             )
 
         elif tool_name == "get_sick_cattle_and_health_warnings":
-            sick = data.get("sick_cattle", [])
-            action = data.get("recommended_action", "Isolate flagged animals.")
+            filtered_data = _filter_strict_low_bcs_result(data)
+            sick = [
+                s for s in (filtered_data.get("sick_cattle") or [])
+                if s.get("bcs_score") is None or float(s["bcs_score"]) < 2.5
+            ]
+            action = filtered_data.get("recommended_action", "Isolate flagged animals.")
             if sick:
                 items = []
                 for s in sick:
@@ -717,56 +967,104 @@ class AgentRouter:
                         f"  - *Warning:* Low Body Condition (BCS {s.get('bcs_score')}/5.0)\n"
                         f"  - *Last Seen:* **{s.get('last_seen')}**"
                     )
+                if is_tamil:
+                    return (
+                        f"**குறைந்த BCS (< 2.5) மற்றும் உடல்நல எச்சரிக்கைகள்:**\n\n"
+                        + "\n".join(items)
+                        + f"\n\n**பரிந்துரை:** {action}"
+                    )
+                if is_hindi:
+                    return (
+                        f"**कम BCS (< 2.5) और स्वास्थ्य चेतावनी:**\n\n"
+                        + "\n".join(items)
+                        + f"\n\n**सुझाव:** {action}"
+                    )
+                if is_hinglish:
+                    return (
+                        f"**Low BCS (< 2.5) aur Health Warnings:**\n\n"
+                        + "\n".join(items)
+                        + f"\n\n**Action:** {action}"
+                    )
+                if is_tanglish:
+                    return (
+                        f"**Low BCS (< 2.5) & Health Warnings Maadugal:**\n\n"
+                        + "\n".join(items)
+                        + f"\n\n**Action Plan:** {action}"
+                    )
                 return (
                     f"**Health Warnings & Disease Alerts:**\n\n"
                     + "\n".join(items)
                     + f"\n\n**Veterinary Action Plan:**\n• {action}"
                 )
+            if is_tamil:
+                return "ஐயா, நல்ல செய்தி! உங்கள் பண்ணையில் BCS 2.5-க்குக் கீழ் உள்ள மாடுகள் எதுவும் இல்லை."
+            if is_hindi:
+                return "सर, अच्छी खबर है! आपके फार्म में BCS 2.5 से कम वाली कोई गाय नहीं है।"
+            if is_hinglish:
+                return "Sir, abhi farm mein BCS 2.5 se kam wali koi gaay nahi hai."
             if is_tanglish:
-                return "Sir, nalla vishayam! Farm-la entha cow-kum sick alert illa. Ella maatum nalla healthy-ah irukku."
+                return "Sir, nalla vishayam! Farm-la BCS 2.5-ku keezha sick/low-BCS cow edhuvum illa. Ella maatum nalla irukku."
             return "Sir, no sick cattle or low-BCS (< 2.5) health warnings detected."
 
         return "Sir, your farm operations are running normally."
 
     async def _execute_offline_fallback(self, user_text: str, history: list, farm_id: Optional[str] = None, lang: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
         """Contextual multilingual fallback when LLM server is loading."""
+        eff_lang = _normalize_language(user_text, lang)
         lower_u = user_text.lower()
-        is_tamil = (lang in {"ta", "tamil"}) or any(ord(char) >= 0x0B80 and ord(char) <= 0x0BFF for char in user_text)
-        is_hindi = (lang in {"hi", "hindi"}) or any(ord(char) >= 0x0900 and ord(char) <= 0x097F for char in user_text)
+        is_tamil = eff_lang == "ta"
+        is_hindi = eff_lang == "hi"
+        is_hinglish = eff_lang == "hinglish"
+        is_tanglish = eff_lang == "tanglish"
 
         if self._is_greeting_or_introduction(user_text):
-            return self._generate_greeting_response(user_text), {"executed": False, "tool": None, "language": lang}
+            greeting = self._generate_greeting_response(user_text)
+            if not _matches_target_language(greeting, eff_lang):
+                greeting = self._fallback_tool_summary("greeting", {}, user_text, lang=eff_lang)
+            return greeting, {"executed": False, "tool": None, "language": eff_lang}
 
         target_cow = _extract_cattle_tag(user_text)
+        low_bcs_intent = bool(_LOW_BCS_OVERRIDE_RE.search(user_text)) and not target_cow
+
+        if low_bcs_intent and "get_sick_cattle_and_health_warnings" in FARM_TOOLS:
+            tool_result = await FARM_TOOLS["get_sick_cattle_and_health_warnings"]["function"](farm_id=farm_id)
+            tool_result = _filter_strict_low_bcs_result(tool_result if isinstance(tool_result, dict) else {"data": tool_result})
+            summary = self._fallback_tool_summary("get_sick_cattle_and_health_warnings", tool_result, user_text, lang=eff_lang)
+            return summary, {
+                "executed": True,
+                "tool": "get_sick_cattle_and_health_warnings",
+                "language": eff_lang,
+                "result": tool_result,
+            }
 
         if _BCS_QUERY_RE.search(user_text) and not target_cow:
             tool_result = await get_recent_bcs_records(farm_id=farm_id)
-            summary = self._fallback_tool_summary("get_recent_bcs_records", tool_result, user_text, lang=lang)
+            summary = self._fallback_tool_summary("get_recent_bcs_records", tool_result, user_text, lang=eff_lang)
             return summary, {
                 "executed": True,
                 "tool": "get_recent_bcs_records",
-                "language": lang,
+                "language": eff_lang,
                 "result": tool_result,
             }
 
         if target_cow and "get_cattle_profile" in FARM_TOOLS:
             tool_result = await FARM_TOOLS["get_cattle_profile"]["function"](cattle_id=target_cow, farm_id=farm_id)
-            summary = self._fallback_tool_summary("get_cattle_profile", tool_result, user_text, lang=lang)
+            summary = self._fallback_tool_summary("get_cattle_profile", tool_result, user_text, lang=eff_lang)
             return summary, {
                 "executed": True,
                 "tool": "get_cattle_profile",
-                "language": lang,
+                "language": eff_lang,
                 "result": tool_result,
-                "proof_images": tool_result.get("proof_images", []),
+                "proof_images": tool_result.get("proof_images", []) if isinstance(tool_result, dict) else [],
             }
 
         if _is_inventory_query(lower_u) and "get_warehouse_inventory" in FARM_TOOLS:
             tool_result = await FARM_TOOLS["get_warehouse_inventory"]["function"](item_query=user_text, farm_id=farm_id)
-            summary = self._fallback_tool_summary("get_warehouse_inventory", tool_result, user_text, lang=lang)
+            summary = self._fallback_tool_summary("get_warehouse_inventory", tool_result, user_text, lang=eff_lang)
             return summary, {
                 "executed": True,
                 "tool": "get_warehouse_inventory",
-                "language": lang,
+                "language": eff_lang,
                 "result": tool_result,
             }
 
@@ -774,9 +1072,13 @@ class AgentRouter:
             resp = "ஐயா, நான் உங்கள் பண்ணைக் கேள்விகளுக்கு உதவ தயாராக உள்ளேன்."
         elif is_hindi:
             resp = "सर, मैं आपके डेयरी फार्म से जुड़े सवालों के लिए तैयार हूँ।"
+        elif is_hinglish:
+            resp = "Sir, main aapke farm ke sawalon ke liye ready hoon."
+        elif is_tanglish:
+            resp = "Sir, naan unga farm kelvigalukku help panna ready-ah irukken."
         else:
             resp = "Sir, I am listening and ready to assist you as your farm supervisor."
-        return resp, {"executed": False, "tool": None, "language": lang}
+        return resp, {"executed": False, "tool": None, "language": eff_lang}
 
 
 tool_router = AgentRouter()
