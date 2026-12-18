@@ -623,12 +623,12 @@ async def get_estrus_and_heat_alerts(
         "recommended_products": [
             {
                 "name": "Chimertech Visual AI Insemination Gun with HD Camera",
-                "url": "[https://chimertech.shop](https://chimertech.shop)",
+                "url": "https://chimertech.shop",
                 "purpose": "Visual cervical examination and precise non-traumatic artificial insemination",
             },
             {
                 "name": "Chimertech Smart Bovine Estrus Detection Kit",
-                "url": "[https://chimertech.shop](https://chimertech.shop)",
+                "url": "https://chimertech.shop",
                 "purpose": "Automated standing heat detection and tracking the optimal 12-18 hour insemination window",
             },
         ],
@@ -950,14 +950,14 @@ async def get_workers_and_staff_data(farm_id: Optional[str] = None, date_str: Op
     farm_code = farm.get("farm_code", "FARM_MAIN") if farm else "FARM_MAIN"
 
     db_workers = []
-    if f_id and await _has_public_table("employees"):
+    if f_id and await _has_public_table("employee_records"):
         try:
             db_workers = await supabase_db.fetch_all(
-                "SELECT id, employee_name AS full_name, role, phone, created_at FROM public.employees WHERE farm_id::text = $1",
+                "SELECT id, name AS full_name, role, phone, created_at FROM public.employee_records WHERE farm_id::text = $1",
                 f_id,
             )
         except Exception as e:
-            logger.warning(f"Error querying employees for workers: {e}")
+            logger.warning(f"Error querying employee_records for workers: {e}")
             db_workers = []
 
     worker_activities = []
@@ -977,7 +977,7 @@ async def get_workers_and_staff_data(farm_id: Optional[str] = None, date_str: Op
     has_data = len(db_workers) > 0 or len(worker_activities) > 0
 
     return {
-        "source": "Live Supabase Database (public.employees)",
+        "source": "Live Supabase Database (public.employee_records)",
         "farm_id": f_id,
         "farm_name": farm_name,
         "farm_code": farm_code,
@@ -1156,7 +1156,7 @@ async def veterinary_and_products_rag(query: str, farm_id: Optional[str] = None)
         "prevention_tips": results.get("prevention_tips", []),
         "recommended_products": products,
         "recommended_product": top_prod,
-        "store_url": results.get("store_url", "[https://chimertech.shop/](https://chimertech.shop/)"),
+        "store_url": results.get("store_url", "https://chimertech.shop/"),
         "clinical_advice": advice,
     }
 
@@ -1719,8 +1719,8 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
     try:
         worker_rows = await supabase_db.fetch_all(
             """
-            SELECT id as worker_id, employee_name AS name, role
-            FROM public.employees
+            SELECT id as worker_id, name, role
+            FROM public.employee_records
             WHERE (farm_id::text = $1 OR $1 = '');
             """,
             f_id,
@@ -1730,7 +1730,7 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
         workers = []
 
     return {
-        "source": "Supabase public.cattles, public.cctv_cameras, public.employees",
+        "source": "Supabase public.cattles, public.cctv_cameras, public.employee_records",
         "farm_id": f_id,
         "total_registered_cattle": total_cows,
         "average_bcs_score": overall_bcs,
@@ -2034,26 +2034,46 @@ async def get_milk_yield_records(
         fq_tbl = f"{schema_n}.{table_n}"
         try:
             cols = await _table_columns(schema_n, table_n)
+            cattle_cols = await _table_columns("public", "cattles") if await _has_public_table("cattles") else set()
+            has_direct_farm_id = "farm_id" in cols
+            join_cattles = (not has_direct_farm_id) and bool(f_id) and ("cattle_id" in cols) and ("id" in cattle_cols)
+
             clauses: List[str] = []
             params: List[Any] = []
-            if "farm_id" in cols and f_id:
+            if has_direct_farm_id and f_id:
                 params.append(str(f_id))
-                clauses.append(f"farm_id::text = ${len(params)}")
+                clauses.append(f"t.farm_id::text = ${len(params)}")
+            elif join_cattles and f_id:
+                params.append(str(f_id))
+                clauses.append(f"c.farm_id::text = ${len(params)}")
+
             cow_col = "cattle_id" if "cattle_id" in cols else ("cow_id" if "cow_id" in cols else None)
             if cands and cow_col:
                 params.append(cands)
-                clauses.append(f"UPPER({cow_col}::text) = ANY(${len(params)}::text[])")
+                if join_cattles:
+                    clauses.append(
+                        f"(UPPER(t.{cow_col}::text) = ANY(${len(params)}::text[]) "
+                        f"OR UPPER(COALESCE(c.cattle_tag_no::text, '')) = ANY(${len(params)}::text[]) "
+                        f"OR UPPER(COALESCE(c.name, '')) = ANY(${len(params)}::text[]))"
+                    )
+                else:
+                    clauses.append(f"UPPER(t.{cow_col}::text) = ANY(${len(params)}::text[])")
+
             date_col = "record_date" if "record_date" in cols else ("date" if "date" in cols else None)
             if date_col and (want_yesterday or want_today):
                 d_val = (now_ist - datetime.timedelta(days=1)) if want_yesterday else now_ist
                 params.append(d_val)
-                clauses.append(f"{date_col}::date = ${len(params)}::date")
+                clauses.append(f"t.{date_col}::date = ${len(params)}::date")
 
-            sql = f"SELECT * FROM {fq_tbl}"
+            from_clause = f"{fq_tbl} t"
+            if join_cattles:
+                from_clause += " JOIN public.cattles c ON c.id = t.cattle_id"
+
+            sql = f"SELECT t.* FROM {from_clause}"
             if clauses:
                 sql += " WHERE " + " AND ".join(clauses)
             if date_col:
-                sql += f" ORDER BY {date_col} DESC"
+                sql += f" ORDER BY t.{date_col} DESC"
             sql += " LIMIT 10;"
             rows = await supabase_db.fetch_all(sql, *params)
             return {
@@ -3024,7 +3044,7 @@ FARM_TOOLS = {
     },
     "get_milk_yield_records": {
         "function": get_milk_yield_records,
-        "description": "Query daily milk yield records (litres, morning/evening session, date) for a specific cow ID such as 1004 or COW1004.",
+        "description": "Query daily milk yield records (litres, morning/evening session, date) for a specific cow ID such as 1004 or COW1004. Can be called alongside get_cattle_profile when both profile/BCS and milk yield are requested.",
         "parameters": {
             "type": "object",
             "properties": {

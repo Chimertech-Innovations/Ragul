@@ -231,7 +231,6 @@ class AgentRouter:
 
         logger.info(f"[AgentRouter] User Input: '{user_text}' | Farm: {farm_id} | Language: '{lang}'")
 
-        # Resolve farm_id dynamically from env if not provided; never hardcode an arbitrary farm UUID
         if not farm_id or not str(farm_id).strip() or str(farm_id).strip().lower() in {"none", "null", "undefined", "unauthenticated"}:
             env_farm = os.getenv("TARGET_FARM_ID", "").strip()
             farm_id = env_farm if env_farm else None
@@ -345,109 +344,95 @@ class AgentRouter:
         content = assistant_msg.get("content", "").strip() if assistant_msg else ""
         is_llm_error = not assistant_msg or not content or "cannot connect" in content.lower() or "error" in content.lower() or "failed" in content.lower() or "offline" in content.lower()
 
-        if tool_calls and _is_inventory_query(lower_u):
-            filtered_calls = []
-            for tc in tool_calls:
-                fn = tc.get("function", {})
-                t_name = fn.get("name") or tc.get("name")
-                if t_name != "get_feed_and_nutrition":
-                    filtered_calls.append(tc)
-            if not filtered_calls:
-                filtered_calls = [
-                    {
-                        "function": {
-                            "name": "get_warehouse_inventory",
-                            "arguments": {"item_query": user_text, "farm_id": farm_id},
-                        }
-                    }
-                ]
-            tool_calls = filtered_calls
-
-        if low_bcs_intent and "get_sick_cattle_and_health_warnings" in FARM_TOOLS:
-            tool_calls = [
-                {
-                    "function": {
-                        "name": "get_sick_cattle_and_health_warnings",
-                        "arguments": {"farm_id": farm_id} if farm_id else {},
-                    }
-                }
-            ]
-
         if tool_calls and len(tool_calls) > 0:
-            first_tool_call = tool_calls[0]
-            function_data = first_tool_call.get("function", {})
-            tool_name = function_data.get("name") or first_tool_call.get("name")
-            raw_args = function_data.get("arguments") or first_tool_call.get("arguments", {})
+            extracted_tag = _extract_cattle_tag(user_text)
+            executed_results: Dict[str, Any] = {}
+            all_proof_images: List[Dict[str, Any]] = []
+            primary_tool_name: Optional[str] = None
+            primary_clean_args: Dict[str, Any] = {}
 
-            if isinstance(raw_args, str):
-                try:
-                    raw_args = json.loads(raw_args)
-                except Exception:
-                    raw_args = {}
+            for tc in tool_calls:
+                function_data = tc.get("function", {})
+                t_name = function_data.get("name") or tc.get("name")
+                raw_args = function_data.get("arguments") or tc.get("arguments", {})
 
-            logger.info(f"[AgentRouter] LLM Selected Tool: {tool_name} with args {raw_args}")
+                if isinstance(raw_args, str):
+                    try:
+                        raw_args = json.loads(raw_args)
+                    except Exception:
+                        raw_args = {}
 
-            tool_spec = FARM_TOOLS.get(tool_name)
-            if tool_spec:
-                clean_args = self._sanitize_tool_args(tool_spec, raw_args, farm_id=farm_id)
-                if "cattle_id" in tool_spec.get("parameters", {}).get("properties", {}) and not clean_args.get("cattle_id"):
-                    extracted_tag = _extract_cattle_tag(user_text)
+                logger.info(f"[AgentRouter] LLM Selected Tool: {t_name} with args {raw_args}")
+
+                t_spec = FARM_TOOLS.get(t_name)
+                if not t_spec and t_name != "get_recent_bcs_records":
+                    continue
+
+                c_args = (
+                    self._sanitize_tool_args(t_spec, raw_args, farm_id=farm_id)
+                    if t_spec
+                    else ({"farm_id": farm_id} if farm_id else {})
+                )
+                if t_spec and "cattle_id" in t_spec.get("parameters", {}).get("properties", {}) and not c_args.get("cattle_id"):
                     if extracted_tag:
-                        clean_args["cattle_id"] = extracted_tag
+                        c_args["cattle_id"] = extracted_tag
 
-                # DEF-03 routing: low-BCS / underconditioned / sick / thin queries without a specific cow tag
-                # route strictly to get_sick_cattle_and_health_warnings (BCS < 2.5)
-                if low_bcs_intent and "get_sick_cattle_and_health_warnings" in FARM_TOOLS:
-                    tool_name = "get_sick_cattle_and_health_warnings"
-                    tool_spec = FARM_TOOLS["get_sick_cattle_and_health_warnings"]
-                    clean_args = {"farm_id": farm_id} if farm_id else {}
-                elif tool_name == "get_cattle_profile" and _BCS_QUERY_RE.search(user_text) and not clean_args.get("cattle_id"):
-                    tool_name = "get_recent_bcs_records"
-                    tool_spec = FARM_TOOLS.get("get_recent_bcs_records")
-                    clean_args = {"farm_id": farm_id} if farm_id else {}
+                if t_name == "get_recent_bcs_records" and low_bcs_intent:
+                    c_args["low_bcs_only"] = True
+                    c_args["max_bcs"] = 2.5
 
-                if tool_name == "get_recent_bcs_records" and low_bcs_intent:
-                    clean_args["low_bcs_only"] = True
-                    clean_args["max_bcs"] = 2.5
-
-                if tool_name == "veterinary_and_products_rag" and not clean_args.get("query"):
-                    clean_args["query"] = user_text
+                if t_name == "veterinary_and_products_rag" and not c_args.get("query"):
+                    c_args["query"] = user_text
 
                 is_today_q = any(w in lower_u for w in ["today", "இன்று", "आज"])
                 is_yester_q = any(w in lower_u for w in ["yesterday", "yester", "நேற்று", "कल"])
-                if tool_name in ["get_farm_overview", "get_estrus_and_heat_alerts", "get_feed_and_nutrition", "get_cctv_proof_and_images", "get_milk_yield_records"]:
-                    if is_today_q and not clean_args.get("target_date"):
-                        clean_args["target_date"] = "today"
-                    elif is_yester_q and not clean_args.get("target_date"):
-                        clean_args["target_date"] = "yesterday"
+                if t_name in ["get_farm_overview", "get_estrus_and_heat_alerts", "get_feed_and_nutrition", "get_cctv_proof_and_images", "get_milk_yield_records"]:
+                    if is_today_q and not c_args.get("target_date"):
+                        c_args["target_date"] = "today"
+                    elif is_yester_q and not c_args.get("target_date"):
+                        c_args["target_date"] = "yesterday"
 
                 try:
-                    if tool_name == "get_recent_bcs_records" and not tool_spec:
-                        tool_result = await get_recent_bcs_records(**clean_args)
+                    if t_name == "get_recent_bcs_records" and not t_spec:
+                        t_res = await get_recent_bcs_records(**c_args)
                     else:
-                        tool_result = await tool_spec["function"](**clean_args)
+                        t_res = await t_spec["function"](**c_args)
                 except Exception as e:
-                    logger.warning(f"[AgentRouter] Tool '{tool_name}' execution error: {e}. Retrying safely...")
+                    logger.warning(f"[AgentRouter] Tool '{t_name}' execution error: {e}. Retrying safely...")
                     try:
-                        tool_result = await tool_spec["function"](farm_id=farm_id)
-                    except Exception as e2:
-                        try:
-                            tool_result = await tool_spec["function"]()
-                        except Exception as e3:
-                            logger.error(f"[AgentRouter] Tool '{tool_name}' failed completely: {e3}")
-                            tool_result = {
-                                "status": "unavailable",
-                                "message": f"Real-time sensor data temporarily unavailable for {tool_name}.",
-                                "proof_images": []
-                            }
+                        t_res = await t_spec["function"](farm_id=farm_id) if t_spec else {}
+                    except Exception as e3:
+                        logger.error(f"[AgentRouter] Tool '{t_name}' failed completely: {e3}")
+                        t_res = {
+                            "status": "unavailable",
+                            "message": f"Real-time sensor data temporarily unavailable for {t_name}.",
+                            "proof_images": [],
+                        }
 
-                if not isinstance(tool_result, dict):
-                    tool_result = {"data": tool_result}
+                if not isinstance(t_res, dict):
+                    t_res = {"data": t_res}
 
-                if tool_name == "get_sick_cattle_and_health_warnings" or low_bcs_intent:
-                    tool_result = _filter_strict_low_bcs_result(tool_result)
+                if t_name == "get_sick_cattle_and_health_warnings" or low_bcs_intent:
+                    t_res = _filter_strict_low_bcs_result(t_res)
 
-                proof_images = tool_result.get("proof_images", [])
+                executed_results[t_name] = t_res
+                if isinstance(t_res.get("proof_images"), list):
+                    all_proof_images.extend(t_res["proof_images"])
+
+                if primary_tool_name is None:
+                    primary_tool_name = t_name
+                    primary_clean_args = c_args
+
+            if executed_results:
+                tool_name = primary_tool_name
+                clean_args = primary_clean_args
+                proof_images = all_proof_images
+                tool_result = (
+                    next(iter(executed_results.values()))
+                    if len(executed_results) == 1
+                    else executed_results
+                )
+                tools_label = ", ".join(executed_results.keys())
 
                 lang_sys_prefix = ""
                 if lang in {"ta", "tamil"}:
@@ -513,7 +498,7 @@ class AgentRouter:
                     f"{lang_sys_prefix}"
                     f"Current Real-Time: {curr_time_str}. Today is {today_str}, yesterday was {yesterday_str}.\n"
                     f"User asked: '{user_text}' (Detected Language: {lang})\n\n"
-                    f"Retrieved Farm Vision & Telemetry Data for '{tool_name}':\n"
+                    f"Retrieved Farm Vision & Telemetry Data for '{tools_label}':\n"
                     f"{json.dumps(tool_result, default=str, ensure_ascii=False)}\n\n"
                     "FORMATTING & ACCURACY REQUIREMENTS:\n"
                     f"1. STRICT TEMPORAL ACCURACY: If user asked for TODAY, report ONLY today's data ({today_str}). If 0 events, state clearly 0 events. NEVER mix dates.\n"
@@ -541,20 +526,22 @@ class AgentRouter:
                 if synth_content and "cannot connect" not in synth_content.lower() and "error" not in synth_content.lower() and "offline" not in synth_content.lower():
                     final_answer = self._clean_spoken_output(synth_content)
                     if not _matches_target_language(final_answer, lang):
-                        final_answer = self._fallback_tool_summary(tool_name, tool_result, user_text, lang=lang)
+                        final_answer = self._fallback_tool_summary(tool_name, executed_results[tool_name], user_text, lang=lang)
                     return final_answer, {
                         "executed": True,
                         "tool": tool_name,
+                        "tools_called": list(executed_results.keys()),
                         "language": lang,
                         "arguments": clean_args,
                         "result": tool_result,
                         "proof_images": proof_images
                     }
 
-                direct_summary = self._fallback_tool_summary(tool_name, tool_result, user_text, lang=lang)
+                direct_summary = self._fallback_tool_summary(tool_name, executed_results[tool_name], user_text, lang=lang)
                 return direct_summary, {
                     "executed": True,
                     "tool": tool_name,
+                    "tools_called": list(executed_results.keys()),
                     "language": lang,
                     "arguments": clean_args,
                     "result": tool_result,
@@ -573,6 +560,10 @@ class AgentRouter:
         """Determines if the message is purely a greeting or asking for identity."""
         lower_u = user_text.lower().strip()
         cleaned = re.sub(r'[^\w\s\u0900-\u0D7F]', '', lower_u).strip()
+        words = cleaned.split()
+
+        if any(ch.isdigit() for ch in cleaned) or len(words) > 4:
+            return False
 
         ACTION_WORDS = {
             "proof", "image", "photo", "pic", "camera", "cctv", "estrus", "heat",
@@ -587,7 +578,6 @@ class AgentRouter:
             "bcs", "melinja",
             "நோய்", "பால்", "மாடு", "மாடுகள்", "பயனர்", "பயனர்கள்", "காய்ச்சல்", "அறிகுறி", "உற்பத்தி"
         }
-        words = cleaned.split()
         if any(w in ACTION_WORDS for w in words):
             return False
 
@@ -698,14 +688,14 @@ class AgentRouter:
 
         try:
             user_row = await supabase_db.fetch_one(
-                "SELECT name AS full_name, role, phone FROM public.users WHERE id IN (SELECT user_id FROM public.farms WHERE id::text = $1) LIMIT 1",
+                "SELECT name AS full_name, phone_number FROM public.users WHERE id IN (SELECT user_id FROM public.farms WHERE id::text = $1) LIMIT 1",
                 str(f_id),
             )
         except Exception:
             user_row = None
 
         user_name = user_row.get("full_name", "Authorized Farm Owner") if user_row else "Authorized Farm Owner"
-        user_role = (user_row.get("role", "owner") if user_row else "owner").capitalize()
+        user_role = "Owner"
 
         if is_tamil:
             return (
@@ -813,34 +803,36 @@ class AgentRouter:
             if not recs:
                 return f"Sir, no milk yield records found for **Cow {data.get('cattle_id', '')}**."
             r = recs[0]
+            yield_val = r.get("yield_litres") if r.get("yield_litres") is not None else r.get("milk_yield")
+            session_val = r.get("session") or r.get("milking_session")
             if is_tamil:
                 return (
                     f"ஐயா, **மாடு {r.get('cattle_id')}** பால் மகசூல் பதிவு (**{r.get('record_date')}**):\n\n"
-                    f"• **பால் அளவு:** **{r.get('yield_litres')} Litres**\n"
-                    f"• **நேரம்:** **{r.get('session')} session**"
+                    f"• **பால் அளவு:** **{yield_val} Litres**\n"
+                    f"• **நேரம்:** **{session_val} session**"
                 )
             if is_hindi:
                 return (
                     f"सर, **गाय {r.get('cattle_id')}** का दूध रिकॉर्ड (**{r.get('record_date')}**):\n\n"
-                    f"• **दूध उत्पादन:** **{r.get('yield_litres')} Litres**\n"
-                    f"• **सत्र:** **{r.get('session')} session**"
+                    f"• **दूध उत्पादन:** **{yield_val} Litres**\n"
+                    f"• **सत्र:** **{session_val} session**"
                 )
             if is_hinglish:
                 return (
                     f"Sir, **Cow {r.get('cattle_id')}** ka milk record (**{r.get('record_date')}**):\n\n"
-                    f"• **Milk Yield:** **{r.get('yield_litres')} Litres**\n"
-                    f"• **Session:** **{r.get('session')} session**"
+                    f"• **Milk Yield:** **{yield_val} Litres**\n"
+                    f"• **Session:** **{session_val} session**"
                 )
             if is_tanglish:
                 return (
                     f"Sir, **Cow {r.get('cattle_id')}** oda milk yield (**{r.get('record_date')}**):\n\n"
-                    f"• **Milk Yield:** **{r.get('yield_litres')} Litres**\n"
-                    f"• **Session:** **{r.get('session')} session**"
+                    f"• **Milk Yield:** **{yield_val} Litres**\n"
+                    f"• **Session:** **{session_val} session**"
                 )
             return (
                 f"Sir, milk yield record for **{r.get('cattle_id')}** (**{r.get('record_date')}**):\n\n"
-                f"• **Milk Yield:** **{r.get('yield_litres')} Litres**\n"
-                f"• **Session:** **{r.get('session')} session**"
+                f"• **Milk Yield:** **{yield_val} Litres**\n"
+                f"• **Session:** **{session_val} session**"
             )
 
         if tool_name == "get_breeding_and_calving_records":
@@ -1082,3 +1074,5 @@ class AgentRouter:
 
 
 tool_router = AgentRouter()
+
+
