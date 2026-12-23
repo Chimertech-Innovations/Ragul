@@ -37,12 +37,12 @@ log = logging.getLogger("ragul.auth")
 FIREBASE_JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
 
 # LEFT JOIN so a duplicated users.uid is caught even if one of those users has no farm.
-# ":uid" is SQLAlchemy style; use $1 with asyncpg.
+# $1 is asyncpg style.
 FARM_LOOKUP_SQL = """
 SELECT u.id AS user_id, f.id AS farm_id
 FROM public.users u
 LEFT JOIN public.farms f ON f.user_id = u.id
-WHERE u.uid = :uid
+WHERE u.uid = $1
 ORDER BY f.id
 """
 
