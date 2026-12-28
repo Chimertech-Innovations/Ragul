@@ -119,7 +119,11 @@ async def get_recent_bcs_records(
 ) -> Dict[str, Any]:
     """Retrieves recent BCS records from public.bcs_tests (with fallback to public.pashux_cattle_analytics)."""
     f_id = await _resolve_farm_id(farm_id)
-    cutoff = 2.5 if (low_bcs_only and max_bcs is None) else max_bcs
+    cutoff = (
+        min(float(max_bcs), 2.5)
+        if (low_bcs_only and max_bcs is not None)
+        else (2.5 if low_bcs_only else max_bcs)
+    )
     params: List[Any] = []
     conditions: List[str] = []
     if f_id:
@@ -2235,6 +2239,281 @@ async def get_warehouse_inventory(
     }
 
 
+async def get_mastitis_records(
+    cattle_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only lookup of mastitis test records and per-quarter findings scoped to farm_id."""
+    f_id = await _resolve_farm_id(farm_id)
+    cands = _normalize_erp_cow_id(cattle_id)
+    tests: List[Dict[str, Any]] = []
+
+    if await _has_public_table("cattle_mastitis_tests") and await _has_public_table("cattles"):
+        try:
+            clauses: List[str] = []
+            params: List[Any] = []
+            if f_id:
+                params.append(str(f_id))
+                clauses.append(f"c.farm_id::text = ${len(params)}")
+            if cands:
+                params.append(cands)
+                clauses.append(
+                    f"(UPPER(c.cattle_tag_no::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(c.id::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(COALESCE(c.name, '')) = ANY(${len(params)}::text[]))"
+                )
+
+            sql = """
+                SELECT t.*, c.cattle_tag_no, c.name AS cattle_name
+                FROM public.cattle_mastitis_tests t
+                JOIN public.cattles c ON c.id = t.cattle_id
+            """
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY t.id DESC LIMIT 50;"
+
+            rows = await supabase_db.fetch_all(sql, *params)
+            tests = [dict(r) for r in rows]
+
+            quarters_by_test: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            if tests and await _has_public_table("cattle_mastitis_test_quarters"):
+                q_cols = await _table_columns("public", "cattle_mastitis_test_quarters")
+                fk_col = next(
+                    (col for col in ("test_id", "mastitis_test_id", "cattle_mastitis_test_id") if col in q_cols),
+                    None,
+                )
+                test_ids = [str(t["id"]) for t in tests if t.get("id") is not None]
+                if fk_col and test_ids:
+                    q_rows = await supabase_db.fetch_all(
+                        f"""
+                        SELECT {fk_col} AS test_ref, quarter, result, score
+                        FROM public.cattle_mastitis_test_quarters
+                        WHERE {fk_col}::text = ANY($1::text[])
+                        ORDER BY id ASC;
+                        """,
+                        test_ids,
+                    )
+                    for qr in q_rows:
+                        quarters_by_test[str(qr["test_ref"])].append(
+                            {
+                                "quarter": qr.get("quarter"),
+                                "result": qr.get("result"),
+                                "score": qr.get("score"),
+                            }
+                        )
+
+            for t in tests:
+                t["quarters"] = quarters_by_test.get(str(t.get("id")), [])
+        except Exception as e:
+            logger.warning(f"[get_mastitis_records] Error querying cattle_mastitis_tests: {e}")
+
+    return {
+        "source": "Supabase public.cattle_mastitis_tests",
+        "farm_id": f_id,
+        "cattle_id": cattle_id,
+        "total_tests": len(tests),
+        "tests": tests,
+    }
+
+
+async def get_medication_records(
+    cattle_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only lookup of cattle medication records scoped to farm_id."""
+    f_id = await _resolve_farm_id(farm_id)
+    cands = _normalize_erp_cow_id(cattle_id)
+    records: List[Dict[str, Any]] = []
+
+    if await _has_public_table("cattle_medication_records") and await _has_public_table("cattles"):
+        try:
+            clauses: List[str] = []
+            params: List[Any] = []
+            if f_id:
+                params.append(str(f_id))
+                clauses.append(f"c.farm_id::text = ${len(params)}")
+            if cands:
+                params.append(cands)
+                clauses.append(
+                    f"(UPPER(c.cattle_tag_no::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(c.id::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(COALESCE(c.name, '')) = ANY(${len(params)}::text[]))"
+                )
+
+            sql = """
+                SELECT m.*, c.cattle_tag_no, c.name AS cattle_name
+                FROM public.cattle_medication_records m
+                JOIN public.cattles c ON c.id = m.cattle_id
+            """
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY m.start_date DESC NULLS LAST, m.id DESC LIMIT 50;"
+
+            rows = await supabase_db.fetch_all(sql, *params)
+            records = [dict(r) for r in rows]
+        except Exception as e:
+            logger.warning(f"[get_medication_records] Error querying cattle_medication_records: {e}")
+
+    return {
+        "source": "Supabase public.cattle_medication_records",
+        "farm_id": f_id,
+        "cattle_id": cattle_id,
+        "total_records": len(records),
+        "records": records,
+    }
+
+
+async def get_vaccination_records(
+    cattle_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only lookup of cattle vaccination records scoped to farm_id."""
+    f_id = await _resolve_farm_id(farm_id)
+    cands = _normalize_erp_cow_id(cattle_id)
+    records: List[Dict[str, Any]] = []
+
+    if (
+        await _has_public_table("cattle_vaccination_map")
+        and await _has_public_table("vaccination")
+        and await _has_public_table("cattles")
+    ):
+        try:
+            clauses: List[str] = []
+            params: List[Any] = []
+            if f_id:
+                params.append(str(f_id))
+                clauses.append(f"c.farm_id::text = ${len(params)}")
+            if cands:
+                params.append(cands)
+                clauses.append(
+                    f"(UPPER(c.cattle_tag_no::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(c.id::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(COALESCE(c.name, '')) = ANY(${len(params)}::text[]))"
+                )
+
+            sql = """
+                SELECT
+                    cvm.cattle_id,
+                    c.cattle_tag_no,
+                    c.name,
+                    cvm.vaccination_id,
+                    v.type AS vaccine_type
+                FROM public.cattle_vaccination_map cvm
+                JOIN public.vaccination v ON v.id = cvm.vaccination_id
+                JOIN public.cattles c ON c.id = cvm.cattle_id
+            """
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY c.id ASC, v.id ASC LIMIT 100;"
+
+            rows = await supabase_db.fetch_all(sql, *params)
+            records = [dict(r) for r in rows]
+        except Exception as e:
+            logger.warning(f"[get_vaccination_records] Error querying cattle_vaccination_map: {e}")
+
+    return {
+        "source": "Supabase public.cattle_vaccination_map",
+        "farm_id": f_id,
+        "cattle_id": cattle_id,
+        "total_records": len(records),
+        "records": records,
+    }
+
+
+async def get_pregnancy_stage_records(
+    cattle_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only lookup of pregnancy checks, monitoring logs, and global breeding stages."""
+    f_id = await _resolve_farm_id(farm_id)
+    cands = _normalize_erp_cow_id(cattle_id)
+    pregnancy_checks: List[Dict[str, Any]] = []
+    pregnancy_monitoring: List[Dict[str, Any]] = []
+    breeding_stages: List[Dict[str, Any]] = []
+
+    has_cattles = await _has_public_table("cattles")
+
+    if has_cattles and await _has_public_table("pregnancy_checks"):
+        try:
+            clauses: List[str] = []
+            params: List[Any] = []
+            if f_id:
+                params.append(str(f_id))
+                clauses.append(f"c.farm_id::text = ${len(params)}")
+            if cands:
+                params.append(cands)
+                clauses.append(
+                    f"(UPPER(c.cattle_tag_no::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(c.id::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(COALESCE(c.name, '')) = ANY(${len(params)}::text[]))"
+                )
+
+            sql = """
+                SELECT pc.*, c.cattle_tag_no, c.name AS cattle_name
+                FROM public.pregnancy_checks pc
+                JOIN public.cattles c ON c.id = pc.cattle_id
+            """
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY pc.check_date DESC LIMIT 50;"
+
+            rows = await supabase_db.fetch_all(sql, *params)
+            pregnancy_checks = [dict(r) for r in rows]
+        except Exception as e:
+            logger.warning(f"[get_pregnancy_stage_records] Error querying pregnancy_checks: {e}")
+
+    if has_cattles and await _has_public_table("pregnancy_monitoring"):
+        try:
+            clauses = []
+            params = []
+            if f_id:
+                params.append(str(f_id))
+                clauses.append(f"c.farm_id::text = ${len(params)}")
+            if cands:
+                params.append(cands)
+                clauses.append(
+                    f"(UPPER(c.cattle_tag_no::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(c.id::text) = ANY(${len(params)}::text[]) "
+                    f"OR UPPER(COALESCE(c.name, '')) = ANY(${len(params)}::text[]))"
+                )
+
+            sql = """
+                SELECT pm.*, c.cattle_tag_no, c.name AS cattle_name
+                FROM public.pregnancy_monitoring pm
+                JOIN public.cattles c ON c.id = pm.cattle_id
+            """
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY pm.monitoring_date DESC LIMIT 50;"
+
+            rows = await supabase_db.fetch_all(sql, *params)
+            pregnancy_monitoring = [dict(r) for r in rows]
+        except Exception as e:
+            logger.warning(f"[get_pregnancy_stage_records] Error querying pregnancy_monitoring: {e}")
+
+    if await _has_public_table("breeding_stages"):
+        try:
+            rows = await supabase_db.fetch_all(
+                """
+                SELECT id, stage, created_at
+                FROM public.breeding_stages
+                ORDER BY id ASC;
+                """
+            )
+            breeding_stages = [dict(r) for r in rows]
+        except Exception as e:
+            logger.warning(f"[get_pregnancy_stage_records] Error querying breeding_stages: {e}")
+
+    return {
+        "source": "Supabase public.pregnancy_checks, public.pregnancy_monitoring, public.breeding_stages",
+        "farm_id": f_id,
+        "cattle_id": cattle_id,
+        "pregnancy_checks": pregnancy_checks,
+        "pregnancy_monitoring": pregnancy_monitoring,
+        "breeding_stages": breeding_stages,
+    }
+
+
 # ----------------- SH-09: ATOMIC INVENTORY DEDUCTION ON LOW BCS ----------------- #
 
 
@@ -3099,6 +3378,50 @@ FARM_TOOLS = {
             "properties": {
                 "farm_id": {"type": "string", "description": "Farm ID (optional; defaults to active/authorized farm)"},
                 "jurisdiction": {"type": "string", "enum": ["NZ", "AUS"], "description": "Optional jurisdiction override ('NZ' or 'AUS')"},
+            },
+        },
+    },
+    "get_mastitis_records": {
+        "function": get_mastitis_records,
+        "description": "Read-only lookup of cattle mastitis test records and per-quarter findings (quarter, result, score) scoped to the farm.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "cattle_id": {"type": "string", "description": "Optional cow tag number, ID, or name (e.g. '1004' or 'COW1004')"},
+                "farm_id": {"type": "string", "description": "Farm ID (optional)"},
+            },
+        },
+    },
+    "get_medication_records": {
+        "function": get_medication_records,
+        "description": "Read-only lookup of cattle medication and treatment records ordered by start date scoped to the farm.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "cattle_id": {"type": "string", "description": "Optional cow tag number, ID, or name (e.g. '1004' or 'COW1004')"},
+                "farm_id": {"type": "string", "description": "Farm ID (optional)"},
+            },
+        },
+    },
+    "get_vaccination_records": {
+        "function": get_vaccination_records,
+        "description": "Read-only lookup of cattle vaccination mappings and vaccine types scoped to the farm.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "cattle_id": {"type": "string", "description": "Optional cow tag number, ID, or name (e.g. '1004' or 'COW1004')"},
+                "farm_id": {"type": "string", "description": "Farm ID (optional)"},
+            },
+        },
+    },
+    "get_pregnancy_stage_records": {
+        "function": get_pregnancy_stage_records,
+        "description": "Read-only lookup of cattle pregnancy checks, pregnancy monitoring records (scoped to farm), and reference breeding stages.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "cattle_id": {"type": "string", "description": "Optional cow tag number, ID, or name (e.g. '1004' or 'COW1004')"},
+                "farm_id": {"type": "string", "description": "Farm ID (optional)"},
             },
         },
     },

@@ -1,7 +1,9 @@
 import json
 import logging
+import os
 import re
 import base64
+import unicodedata
 import urllib.parse
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -21,7 +23,7 @@ from fastapi import (
     Form
 )
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from .config import settings
 from .database.supabase_client import supabase_db
@@ -32,6 +34,7 @@ from .tools.farm_tools import (
     get_feed_and_nutrition,
     get_cameras_status,
     get_cow_activity_history,
+    get_cattle_profile,
     get_cctv_proof_and_images,
     get_farm_herd_summary,
     get_single_day_cattle_graphical_analytics
@@ -53,6 +56,60 @@ from .memory import chat_history
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ragul_api")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid integer for env %s=%r; using default %d", name, raw, default)
+        return default
+
+
+def _cors_origins() -> List[str]:
+    raw = os.getenv("CORS_ORIGINS", "*").strip()
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["*"]
+
+
+def _media_storage_prefixes() -> List[str]:
+    raw = os.getenv("SUPABASE_MEDIA_PREFIXES", "").strip()
+    return [prefix.strip().strip("/") for prefix in raw.split(",") if prefix.strip().strip("/")]
+
+
+def _trim_unicode_safe(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if text[max_chars].isspace():
+        return text[:max_chars].strip()
+    cut = max_chars
+    while cut > 0 and not text[cut - 1].isspace():
+        cut -= 1
+    if cut > 0:
+        return text[:cut].strip()
+    cut = max_chars
+    while cut > 0 and unicodedata.category(text[cut])[0] == "M":
+        cut -= 1
+    if cut == 0:
+        cut = max_chars
+        while cut < len(text) and unicodedata.category(text[cut])[0] == "M":
+            cut += 1
+    return text[:cut].strip()
+
+
+def _build_tts_url_text(response_text: str) -> str:
+    clean_speech = tts_engine.clean_text(response_text).strip()
+    max_chars = _env_int("TTS_URL_MAX_CHARS", 0)
+    return _trim_unicode_safe(clean_speech, max_chars)
+
+
+def _build_ws_snippet(response_text: str) -> str:
+    snippet = re.sub(r'[*_#`~]', '', response_text).strip()
+    max_chars = _env_int("TTS_SNIPPET_MAX_CHARS", 0)
+    return _trim_unicode_safe(snippet, max_chars)
 
 
 async def _has_public_table(table_name: str) -> bool:
@@ -114,10 +171,11 @@ install_auth(
 )
 
 # Added after auth so CORS wraps it and 401/403 replies keep CORS headers.
+_allowed_origins = _cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=_allowed_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -178,6 +236,14 @@ class ChatRequest(BaseModel):
     uid: Optional[str] = None
     user_id: Optional[str] = None
     return_audio_base64: Optional[bool] = False
+
+    @model_validator(mode="after")
+    def validate_message_or_audio(self) -> "ChatRequest":
+        has_message = bool(self.message and self.message.strip())
+        has_audio = bool(self.audio_base64 and self.audio_base64.strip())
+        if not has_message and not has_audio:
+            raise ValueError("Either 'message' (text) or 'audio_base64' (audio data) must be provided.")
+        return self
 
 
 class ChatResponse(BaseModel):
@@ -246,11 +312,7 @@ async def get_media_image(path: str = Query(...)):
                 )
 
             filename = clean_path.split("/")[-1]
-            candidate_prefixes = [
-                "098b67ef-059a-4c2d-965a-06399e5a1bdf/images",
-                "732fd751-a34b-4de7-80fd-9330ce729a35/images",
-                "584cab92-d75d-4aa0-824a-c07423aa6453/images"
-            ]
+            candidate_prefixes = _media_storage_prefixes()
             for prefix in candidate_prefixes:
                 alt_path = f"{prefix}/{filename}"
                 if alt_path == clean_path:
@@ -337,7 +399,8 @@ async def get_farm_activities(
             params.append(f"%{cattle_id}%")
             query += f" AND cattle_id ILIKE ${len(params)}"
 
-        query += f" ORDER BY start_time DESC LIMIT {limit};"
+        params.append(limit)
+        query += f" ORDER BY start_time DESC LIMIT ${len(params)};"
         rows = await supabase_db.fetch_all(query, *params)
 
         result = []
@@ -367,6 +430,16 @@ async def get_cow_detail(cow_id: str, http_req: Request, farm_id: Optional[str] 
     farm_id = resolve_farm_id(http_req, farm_id)
     try:
         summary = await get_cow_activity_history(cow_id, farm_id)
+        if not summary or summary.get("status") == "not_found":
+            profile = await get_cattle_profile(cow_id, farm_id)
+            if profile and profile.get("found") and str(profile.get("farm_id")) == str(farm_id):
+                return {
+                    **profile,
+                    "status": "success",
+                    "total_events_logged": 0,
+                    "activities": [],
+                    "history": [],
+                }
         return summary
     except Exception as e:
         logger.error(f"[API] Error getting cow detail for {cow_id}: {e}")
@@ -506,7 +579,7 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
 
     if not user_text:
         raise HTTPException(
-            status_code=400,
+            status_code=422,
             detail="Either 'message' (text) or 'audio_base64' (audio data) must be provided."
         )
 
@@ -562,11 +635,7 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
     )
 
     clean_speech = tts_engine.clean_text(response_text).strip()
-    url_speech_text = (
-        clean_speech[:1800].rsplit(" ", 1)[0].strip()
-        if len(clean_speech) > 1800 and " " in clean_speech[:1800]
-        else clean_speech
-    )
+    url_speech_text = _build_tts_url_text(response_text)
     encoded_query = urllib.parse.quote_plus(url_speech_text)
     base_url = str(http_req.base_url).rstrip("/")
     audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
@@ -700,11 +769,7 @@ async def chat_audio_upload_endpoint(
     )
 
     clean_speech = tts_engine.clean_text(response_text).strip()
-    url_speech_text = (
-        clean_speech[:1800].rsplit(" ", 1)[0].strip()
-        if len(clean_speech) > 1800 and " " in clean_speech[:1800]
-        else clean_speech
-    )
+    url_speech_text = _build_tts_url_text(response_text)
     encoded_query = urllib.parse.quote_plus(url_speech_text)
     base_url = str(http_req.base_url).rstrip("/")
     audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
@@ -783,6 +848,9 @@ async def websocket_voice_endpoint(websocket: WebSocket):
     try:
         while True:
             data = await websocket.receive()
+            if data.get("type") == "websocket.disconnect":
+                logger.info(f"[WS] Voice Client Disconnected: {session_id}")
+                break
             if "bytes" in data and data["bytes"]:
                 chunk = data["bytes"]
                 has_speech, vad_state = vad_processor.process_chunk(chunk)
@@ -852,7 +920,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         await chat_history.save(ctx, client_farm_id, session_id, "assistant", response_text, stt_lang)
 
                         proof_images = tool_meta.get("proof_images") if tool_meta else None
-                        clean_snippet = re.sub(r'[*_#`~]', '', response_text)[:300].strip()
+                        clean_snippet = _build_ws_snippet(response_text)
                         encoded_q = urllib.parse.quote_plus(clean_snippet)
                         audio_link = f"/api/tts?text={encoded_q}&language={stt_lang}"
 
@@ -872,6 +940,13 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             elif "text" in data and data["text"]:
                 try:
                     payload = json.loads(data["text"])
+                    if not isinstance(payload, dict):
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "INVALID_MESSAGE",
+                            "message": "Expected a JSON object payload.",
+                        })
+                        continue
                     msg_type = payload.get("type")
                     if msg_type == "ping":
                         await websocket.send_json({"type": "pong"})
@@ -887,24 +962,34 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         logger.info(f"[WS] Socket associated with farm_id: {client_farm_id}")
                         await websocket.send_json({"type": "farm_set", "farm_id": client_farm_id})
                     elif msg_type == "chat_text":
-                        user_text = payload.get("text", "").strip()
+                        raw_text = payload.get("text")
+                        user_text = raw_text.strip() if isinstance(raw_text, str) else ""
                         farm_id = payload.get("farm_id") or client_farm_id
-                        if user_text and not allowed(farm_id):
+                        if not user_text:
+                            await websocket.send_json({
+                                "type": "error",
+                                "code": "EMPTY_MESSAGE",
+                                "message": "Field 'text' is required.",
+                            })
+                        elif not allowed(farm_id):
                             await websocket.send_json({"type": "error", "code": "FARM_MISMATCH"})
-                        elif user_text:
+                        else:
+                            req_lang = payload.get("language") or "auto"
                             history = await chat_history.load(ctx, farm_id, session_id)
                             response_text, tool_meta = await tool_router.process_user_message(
                                 user_text=user_text,
                                 history=history,
                                 session_id=f"{farm_id}:{session_id}",
-                                farm_id=farm_id
+                                farm_id=farm_id,
+                                detected_language=req_lang,
                             )
-                            await chat_history.save(ctx, farm_id, session_id, "user", user_text)
-                            await chat_history.save(ctx, farm_id, session_id, "assistant", response_text)
+                            eff_lang = (tool_meta or {}).get("language") or req_lang
+                            await chat_history.save(ctx, farm_id, session_id, "user", user_text, eff_lang)
+                            await chat_history.save(ctx, farm_id, session_id, "assistant", response_text, eff_lang)
                             proof_images = tool_meta.get("proof_images") if tool_meta else None
-                            clean_snippet = re.sub(r'[*_#`~]', '', response_text)[:300].strip()
+                            clean_snippet = _build_ws_snippet(response_text)
                             encoded_q = urllib.parse.quote_plus(clean_snippet)
-                            audio_link = f"/api/tts?text={encoded_q}&language=en"
+                            audio_link = f"/api/tts?text={encoded_q}&language={eff_lang}"
 
                             await websocket.send_json({
                                 "type": "agent_response",
@@ -914,8 +999,26 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                                 "tool_meta": tool_meta,
                                 "proof_images": proof_images
                             })
-                except Exception as ex:
+                    else:
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "UNKNOWN_MESSAGE_TYPE",
+                            "message": f"Unsupported message type: {msg_type}",
+                        })
+                except json.JSONDecodeError as ex:
                     logger.warning(f"[WS] Message parse error: {ex}")
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "INVALID_MESSAGE",
+                        "message": "Invalid JSON message payload.",
+                    })
+                except Exception as ex:
+                    logger.warning(f"[WS] Message processing error: {ex}")
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "INTERNAL_ERROR",
+                        "message": "Failed to process message.",
+                    })
 
     except WebSocketDisconnect:
         logger.info(f"[WS] Voice Client Disconnected: {session_id}")

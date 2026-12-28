@@ -56,6 +56,17 @@ class AuthError(Exception):
         super().__init__(message)
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        log.warning("invalid integer for env %s=%r; using default %d", name, raw, default)
+        return default
+
+
 @dataclass(frozen=True)
 class AuthSettings:
     mode: str = "enforce"
@@ -66,8 +77,9 @@ class AuthSettings:
     @classmethod
     def from_env(cls) -> "AuthSettings":
         return cls(
-            mode=os.getenv("AUTH_MODE", "enforce").strip().lower(),
+            mode=os.getenv("AUTH_MODE", "enforce").strip().lower() or "enforce",
             project_id=os.getenv("FIREBASE_PROJECT_ID", "").strip(),
+            leeway_seconds=max(0, _env_int("JWT_LEEWAY_SECONDS", 10)),
         )
 
 
@@ -181,7 +193,8 @@ def resolve_farm_id(request: Request, body_farm_id: Optional[str] = None) -> str
     """The single place that decides which farm a request may touch. Pass the result to EVERY SQL tool."""
     ctx: Optional[AuthContext] = getattr(request.state, "auth", None)
     if ctx is None:
-        if request.app.state.auth_settings.mode != "off":
+        auth_mode = getattr(getattr(request.app.state, "auth_settings", None), "mode", "enforce")
+        if auth_mode != "off":
             raise AuthError(401, "UNAUTHORIZED", "Authentication required")
         if not body_farm_id:                       # Phase A only: client is trusted
             raise HTTPException(422, "farm_id is required while AUTH_MODE=off")
