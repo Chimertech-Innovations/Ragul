@@ -16,13 +16,9 @@ class LLMClient:
 
     def _get_openai_client(self) -> AsyncOpenAI:
         if self._async_openai_client is None:
-            api_key = (
-                settings.JARVISLABS_API_KEY
-                or settings.OPENAI_API_KEY
-                or os.environ.get("JARVISLABS_API_KEY", "")
-                or os.environ.get("OPENAI_API_KEY", "")
-                or "sk-jarvislabs-placeholder"
-            )
+            api_key = (settings.JARVISLABS_API_KEY or settings.OPENAI_API_KEY or "").strip()
+            if not api_key:
+                raise RuntimeError("Missing JARVISLABS_API_KEY or OPENAI_API_KEY in settings")
             base_url = settings.LLM_API_BASE.rstrip("/")
             # Fail fast at 20s with max_retries=0 so two-pass calls never stall past HTTP client timeouts
             self._async_openai_client = AsyncOpenAI(
@@ -151,6 +147,10 @@ class LLMClient:
                 )
                 return {"role": "assistant", "content": clean_content}, tool_calls
 
+            except RuntimeError as e:
+                logger.error(
+                    f"[LLMClient] LLM client configuration error (missing API key): {e}. Falling back to direct HTTP or local fallback..."
+                )
             except Exception as e:
                 logger.warning(
                     f"[LLMClient] JarvisLabs API call failed: {e}. Falling back to direct HTTP or local fallback..."
