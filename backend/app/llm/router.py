@@ -81,6 +81,51 @@ _INVENTORY_STOPWORDS = frozenset({
 })
 
 
+_MASTITIS_QUERY_RE = re.compile(
+    r"\b(mastitis|cmt|udder|quarter|quarters|quadmastest|somatic|scc)\b|மடிநோய்|मडी|थनैला|थनेला",
+    re.IGNORECASE,
+)
+_MEDICATION_QUERY_RE = re.compile(
+    r"\b(medication|medications|medicine|medicines|treatment|treatments|treated|antibiotic|antibiotics|drug|drugs|dosage|prescription)\b|மருந்து|சிகிச்சை|दवा|दवाई|इलाज|उपचार",
+    re.IGNORECASE,
+)
+_VACCINATION_QUERY_RE = re.compile(
+    r"\b(vaccination|vaccinations|vaccine|vaccines|vaccinated|immunization|immunisation|booster|shot|shots)\b|தடுப்பூசி|टीका|टीकाकरण|वैक्सीन",
+    re.IGNORECASE,
+)
+_PREGNANCY_QUERY_RE = re.compile(
+    r"\b(pregnancy|pregnant|gestation|conceived|conception|pregnancy\s+check|pregnancy\s+stage|pregnancy\s+monitoring)\b|சினை|கர்ப்பம்|गर्भ|गर्भवती|गाभिन",
+    re.IGNORECASE,
+)
+_REPRO_QUERY_RE = re.compile(
+    r"\b(breeding|bred|insemination|calving|calved|calve|pre[\s_-]?calving|post[\s_-]?calving|reproduction|reproductive|heat\s+record|heat\s+records|estrus\s+record|estrus\s+records)\b|கன்று|இனப்பெருக்கம்|ब्रीडिंग|ब्यात|प्रजनन",
+    re.IGNORECASE,
+)
+_CAMERA_QUERY_RE = re.compile(
+    r"\b(camera|cameras|cctv|cam\d+)\b|கேமரா|சிசிடிவி|कैमरा|कैमरे",
+    re.IGNORECASE,
+)
+
+
+def _match_erp_fallback_tool(user_text: str) -> Optional[str]:
+    """Deterministically maps ERP/camera/health questions to their read-only tool."""
+    if not user_text:
+        return None
+    if _MASTITIS_QUERY_RE.search(user_text):
+        return "get_mastitis_records"
+    if _MEDICATION_QUERY_RE.search(user_text):
+        return "get_medication_records"
+    if _VACCINATION_QUERY_RE.search(user_text):
+        return "get_vaccination_records"
+    if _PREGNANCY_QUERY_RE.search(user_text):
+        return "get_pregnancy_stage_records"
+    if _REPRO_QUERY_RE.search(user_text):
+        return "get_breeding_and_calving_records"
+    if _CAMERA_QUERY_RE.search(user_text):
+        return "get_cameras_status"
+    return None
+
+
 def _is_inventory_query(lower_text: str) -> bool:
     """Returns True when the user is asking about warehouse/inventory stock levels rather than manger CCTV feeding."""
     return any(kw in lower_text for kw in INVENTORY_KEYWORDS)
@@ -322,9 +367,29 @@ class AgentRouter:
         is_yesterday_requested = any(w in lower_u for w in ["yesterday", "yester", "நேற்று", "कल"])
         target_date_requested = "yesterday" if is_yesterday_requested else "today"
 
-        is_farm_status = any(phrase in lower_u for phrase in status_triggers) or (
-            ("status" in lower_u or "stausts" in lower_u or "stiats" in lower_u or "stauts" in lower_u or "happ" in lower_u or "activit" in lower_u) and any(w in lower_u for w in ["today", "yesterday", "yester", "farm", "herd", "now", "இன்று", "நேற்று", "பண்ணை"])
+        is_camera_status_req = bool(_CAMERA_QUERY_RE.search(user_text)) and not any(
+            w in lower_u for w in ["proof", "image", "photo", "pic", "picture", "snapshot", "evidence", "படம்", "ஆதாரம்", "புகைப்படம்", "तस्वीर", "सबूत"]
         )
+        is_farm_status = (not is_camera_status_req) and (
+            any(phrase in lower_u for phrase in status_triggers)
+            or (
+                ("status" in lower_u or "stausts" in lower_u or "stiats" in lower_u or "stauts" in lower_u or "happ" in lower_u or "activit" in lower_u)
+                and any(w in lower_u for w in ["today", "yesterday", "yester", "farm", "herd", "now", "இன்று", "நேற்று", "பண்ணை"])
+            )
+        )
+        if is_camera_status_req and "get_cameras_status" in FARM_TOOLS and any(
+            w in lower_u for w in ["status", "list", "show", "active", "online", "which", "how many", "check", "connected", "all", "நிலை", "स्थिति"]
+        ):
+            logger.info(f"[FastPath] Camera status query dispatched for '{user_text}'")
+            tool_result = await FARM_TOOLS["get_cameras_status"]["function"](farm_id=farm_id)
+            direct_summary = self._fallback_tool_summary("get_cameras_status", tool_result, user_text, lang=lang)
+            return direct_summary, {
+                "executed": True,
+                "tool": "get_cameras_status",
+                "language": lang,
+                "result": tool_result,
+                "proof_images": [],
+            }
         if is_farm_status:
             logger.info(f"[FastPath] Immediate Ground-Truth Farm Overview dispatched for '{user_text}' with target_date='{target_date_requested}'")
             tool_spec = FARM_TOOLS.get("get_farm_overview")
@@ -608,6 +673,11 @@ class AgentRouter:
                 final_clean = self._fallback_tool_summary("greeting", {}, user_text, lang=lang)
             return final_clean, {"executed": False, "tool": None, "language": lang}
 
+        logger.warning(
+            "[AgentRouter] Falling back deterministically (is_llm_error=%s, content_preview=%r)",
+            is_llm_error,
+            (content or "")[:120],
+        )
         return await self._execute_offline_fallback(user_text, history, farm_id=farm_id, lang=lang)
 
     def _is_greeting_or_introduction(self, user_text: str) -> bool:
@@ -907,6 +977,9 @@ class AgentRouter:
         if tool_name == "get_breeding_and_calving_records":
             b_recs = data.get("breeding_records", [])
             c_recs = data.get("calving_records", [])
+            h_recs = data.get("heat_records", [])
+            pre_recs = data.get("pre_calving_records", [])
+            post_recs = data.get("post_calving_records", [])
             if b_recs:
                 b = b_recs[0]
                 b_method = b.get("breeding_method") or b.get("method") or "AI"
@@ -963,16 +1036,164 @@ class AgentRouter:
                     f"Sir, **{c.get('cattle_id')}** calving date: **{c_date}**.\n\n"
                     f"• **Status:** **{c_status}**"
                 )
-            cid = data.get("cattle_id", "")
+            if h_recs or pre_recs or post_recs:
+                sections: List[str] = []
+                if h_recs:
+                    h = h_recs[0]
+                    sections.append(
+                        f"• **Heat Records:** **{len(h_recs)}** (latest: Cow **{h.get('cattle_tag_no') or h.get('cattle_id')}** on **{h.get('detection_date')}**)"
+                    )
+                if pre_recs:
+                    pr = pre_recs[0]
+                    sections.append(
+                        f"• **Pre-Calving Records:** **{len(pre_recs)}** (latest: Cow **{pr.get('cattle_tag_no') or pr.get('cattle_id')}** on **{pr.get('date')}**)"
+                    )
+                if post_recs:
+                    po = post_recs[0]
+                    sections.append(
+                        f"• **Post-Calving Records:** **{len(post_recs)}** (latest: Cow **{po.get('cattle_tag_no') or po.get('cattle_id')}** on **{po.get('record_date')}**)"
+                    )
+                return "Here are the recorded reproduction entries for your farm:\n\n" + "\n".join(sections)
+            cid = data.get("cattle_id") or ""
+            target_label = f" for **Cow {cid}**" if cid else " for your farm"
             if is_tamil:
-                return f"ஐயா, **மாடு {cid}**-க்கு சினைப்பருவ அல்லது கன்று ஈன்ற பதிவுகள் எதுவும் கிடைக்கவில்லை."
+                return f"ஐயா, சினைப்பருவ அல்லது கன்று ஈன்ற பதிவுகள் எதுவும் கிடைக்கவில்லை."
             if is_hindi:
-                return f"सर, **गाय {cid}** का कोई ब्रीडिंग या ब्याने का रिकॉर्ड नहीं मिला।"
+                return f"सर, कोई ब्रीडिंग या ब्याने का रिकॉर्ड नहीं मिला।"
             if is_hinglish:
-                return f"Sir, **gaay {cid}** ka koi breeding ya calving record nahi mila hai."
+                return f"Sir, koi breeding ya calving record nahi mila hai."
             if is_tanglish:
-                return f"Sir, **{cid}** maadu-ku breeding/calving record edhuvum illa."
-            return f"Sir, no breeding or calving records found for **Cow {cid}**."
+                return f"Sir, breeding/calving record edhuvum illa."
+            return f"No breeding, heat, or calving records were found{target_label}."
+
+        if tool_name == "get_mastitis_records":
+            tests = data.get("tests") or []
+            cid = data.get("cattle_id")
+            scope = f" for **Cow {cid}**" if cid else " for your farm"
+            if not tests:
+                if is_tamil:
+                    return "ஐயா, மடிநோய் பரிசோதனை பதிவுகள் எதுவும் இல்லை."
+                if is_hindi:
+                    return "सर, थनैला जांच का कोई रिकॉर्ड नहीं मिला।"
+                if is_hinglish:
+                    return "Sir, mastitis test ka koi record nahi mila hai."
+                if is_tanglish:
+                    return "Sir, mastitis test record edhuvum illa."
+                return f"No mastitis test records were found{scope}."
+            lines = []
+            for t in tests[:10]:
+                tag = t.get("cattle_tag_no") or t.get("cattle_id")
+                t_date = t.get("test_date") or "N/A"
+                t_res = t.get("overall_result") or t.get("test_method") or "Recorded"
+                quarters = t.get("quarters") or []
+                q_str = ", ".join(
+                    f"{q.get('quarter')}: {q.get('result')}"
+                    for q in quarters
+                    if q.get("quarter")
+                )
+                lines.append(
+                    f"• **Cow {tag}** (**{t_date}**): **{t_res}**"
+                    + (f" — Quarters: {q_str}" if q_str else "")
+                )
+            return f"**Mastitis Test Records{scope} ({len(tests)}):**\n\n" + "\n".join(lines)
+
+        if tool_name == "get_medication_records":
+            recs = data.get("records") or []
+            cid = data.get("cattle_id")
+            scope = f" for **Cow {cid}**" if cid else " for your farm"
+            if not recs:
+                if is_tamil:
+                    return "ஐயா, மருந்து அல்லது சிகிச்சை பதிவுகள் எதுவும் இல்லை."
+                if is_hindi:
+                    return "सर, दवा या उपचार का कोई रिकॉर्ड नहीं मिला।"
+                if is_hinglish:
+                    return "Sir, medication ya treatment ka koi record nahi mila hai."
+                if is_tanglish:
+                    return "Sir, medication record edhuvum illa."
+                return f"No medication records were found{scope}."
+            lines = []
+            for r in recs[:10]:
+                tag = r.get("cattle_tag_no") or r.get("cattle_id")
+                med = r.get("medication_name") or "Medication"
+                s_date = r.get("start_date") or "N/A"
+                dosage = f", {r.get('dosage')}" if r.get("dosage") else ""
+                lines.append(f"• **Cow {tag}**: **{med}**{dosage} (Start: **{s_date}**)")
+            return f"**Medication Records{scope} ({len(recs)}):**\n\n" + "\n".join(lines)
+
+        if tool_name == "get_vaccination_records":
+            recs = data.get("records") or []
+            cid = data.get("cattle_id")
+            scope = f" for **Cow {cid}**" if cid else " for your farm"
+            if not recs:
+                if is_tamil:
+                    return "ஐயா, தடுப்பூசி பதிவுகள் எதுவும் இல்லை."
+                if is_hindi:
+                    return "सर, टीकाकरण का कोई रिकॉर्ड नहीं मिला।"
+                if is_hinglish:
+                    return "Sir, vaccination ka koi record nahi mila hai."
+                if is_tanglish:
+                    return "Sir, vaccination record edhuvum illa."
+                return f"No vaccination records were found{scope}."
+            lines = []
+            for r in recs[:15]:
+                tag = r.get("cattle_tag_no") or r.get("cattle_id")
+                vtype = r.get("vaccine_type") or f"Vaccine #{r.get('vaccination_id')}"
+                lines.append(f"• **Cow {tag}**: **{vtype}**")
+            return f"**Vaccination Records{scope} ({len(recs)}):**\n\n" + "\n".join(lines)
+
+        if tool_name == "get_pregnancy_stage_records":
+            checks = data.get("pregnancy_checks") or []
+            monitoring = data.get("pregnancy_monitoring") or []
+            stages = data.get("breeding_stages") or []
+            cid = data.get("cattle_id")
+            scope = f" for **Cow {cid}**" if cid else " for your farm"
+            if not checks and not monitoring:
+                stage_note = ""
+                if stages:
+                    stage_names = ", ".join(str(s.get("stage")) for s in stages if s.get("stage"))
+                    if stage_names:
+                        stage_note = f"\n\n• **Reference Breeding Stages:** {stage_names}"
+                if is_tamil:
+                    return f"ஐயா, கர்ப்பப் பரிசோதனை அல்லது கண்காணிப்பு பதிவுகள் எதுவும் இல்லை.{stage_note}"
+                if is_hindi:
+                    return f"सर, गर्भ जांच या निगरानी का कोई रिकॉर्ड नहीं मिला।{stage_note}"
+                if is_hinglish:
+                    return f"Sir, pregnancy check ya monitoring ka koi record nahi mila hai.{stage_note}"
+                if is_tanglish:
+                    return f"Sir, pregnancy check/monitoring record edhuvum illa.{stage_note}"
+                return f"No pregnancy check or monitoring records were found{scope}.{stage_note}"
+            lines = []
+            for pc in checks[:10]:
+                tag = pc.get("cattle_tag_no") or pc.get("cattle_id")
+                lines.append(
+                    f"• **Check — Cow {tag}** (**{pc.get('check_date') or 'N/A'}**): **{pc.get('result') or 'Recorded'}**"
+                )
+            for pm in monitoring[:10]:
+                tag = pm.get("cattle_tag_no") or pm.get("cattle_id")
+                lines.append(
+                    f"• **Monitoring — Cow {tag}** (**{pm.get('monitoring_date') or 'N/A'}**): **{pm.get('pregnancy_stage') or 'Recorded'}**"
+                )
+            return f"**Pregnancy Records{scope}:**\n\n" + "\n".join(lines)
+
+        if tool_name == "get_cameras_status":
+            cams = data.get("cameras") or []
+            if not cams:
+                if is_tamil:
+                    return "ஐயா, உங்கள் பண்ணையில் பதிவு செய்யப்பட்ட கேமராக்கள் எதுவும் இல்லை."
+                if is_hindi:
+                    return "सर, आपके फार्म में कोई पंजीकृत कैमरा नहीं मिला।"
+                if is_hinglish:
+                    return "Sir, aapke farm mein koi registered camera nahi mila."
+                if is_tanglish:
+                    return "Sir, unga farm-la registered cameras edhuvum illa."
+                return "No cameras are registered for your farm."
+            lines = []
+            for c in cams[:15]:
+                cname = c.get("name") or f"Camera {c.get('camera_id')}"
+                loc = c.get("shed_location") or c.get("location") or "Unspecified shed"
+                dev = f" (Device: **{c.get('device_id')}**)" if c.get("device_id") else ""
+                lines.append(f"• **{cname}** — **{loc}**{dev}")
+            return f"**Registered CCTV Cameras ({len(cams)}):**\n\n" + "\n".join(lines)
 
         if tool_name == "get_cattle_profile":
             if not data.get("found"):
@@ -1136,6 +1357,27 @@ class AgentRouter:
 
         target_cow = _extract_cattle_tag(user_text)
         low_bcs_intent = bool(_LOW_BCS_OVERRIDE_RE.search(user_text)) and not target_cow
+
+        erp_tool = _match_erp_fallback_tool(user_text)
+        if erp_tool and erp_tool in FARM_TOOLS:
+            tool_fn = FARM_TOOLS[erp_tool]["function"]
+            kwargs: Dict[str, Any] = {"farm_id": farm_id}
+            sig_params = FARM_TOOLS[erp_tool].get("parameters", {}).get("properties", {})
+            if target_cow and "cattle_id" in sig_params:
+                kwargs["cattle_id"] = target_cow
+            try:
+                tool_result = await tool_fn(**kwargs)
+            except Exception as exc:
+                logger.exception(f"[AgentRouter] Fallback ERP tool '{erp_tool}' failed: {exc}")
+                tool_result = {"farm_id": farm_id, "cattle_id": target_cow, "status": "unavailable"}
+            summary = self._fallback_tool_summary(erp_tool, tool_result, user_text, lang=eff_lang)
+            return summary, {
+                "executed": True,
+                "tool": erp_tool,
+                "language": eff_lang,
+                "arguments": kwargs,
+                "result": tool_result,
+            }
 
         if low_bcs_intent and "get_sick_cattle_and_health_warnings" in FARM_TOOLS:
             tool_result = await FARM_TOOLS["get_sick_cattle_and_health_warnings"]["function"](farm_id=farm_id)
