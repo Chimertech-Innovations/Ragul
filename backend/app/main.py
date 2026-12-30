@@ -112,6 +112,28 @@ def _build_ws_snippet(response_text: str) -> str:
     return _trim_unicode_safe(snippet, max_chars)
 
 
+def _build_public_base_url(http_req: Request) -> str:
+    """Resolves public-facing base URL, honoring PUBLIC_BASE_URL and reverse-proxy HTTPS headers."""
+    configured = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+
+    fwd_proto = (http_req.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = fwd_proto if fwd_proto in {"http", "https"} else http_req.url.scheme
+
+    fwd_host = (http_req.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    host = fwd_host or (http_req.headers.get("host") or "").strip() or http_req.url.netloc
+    host_only = host.split(":")[0].lower()
+
+    is_local = host_only in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+    is_managed_https_host = host_only.endswith((".up.railway.app", ".railway.app", ".onrender.com"))
+    has_railway_env = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID"))
+    if scheme == "http" and not is_local and (is_managed_https_host or has_railway_env):
+        scheme = "https"
+
+    return f"{scheme}://{host}".rstrip("/")
+
+
 async def _has_public_table(table_name: str) -> bool:
     row = await supabase_db.fetch_one(
         """
@@ -637,7 +659,7 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
     clean_speech = tts_engine.clean_text(response_text).strip()
     url_speech_text = _build_tts_url_text(response_text)
     encoded_query = urllib.parse.quote_plus(url_speech_text)
-    base_url = str(http_req.base_url).rstrip("/")
+    base_url = _build_public_base_url(http_req)
     audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
 
     audio_b64 = None
@@ -771,7 +793,7 @@ async def chat_audio_upload_endpoint(
     clean_speech = tts_engine.clean_text(response_text).strip()
     url_speech_text = _build_tts_url_text(response_text)
     encoded_query = urllib.parse.quote_plus(url_speech_text)
-    base_url = str(http_req.base_url).rstrip("/")
+    base_url = _build_public_base_url(http_req)
     audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
 
     audio_b64 = None
