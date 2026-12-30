@@ -35,6 +35,29 @@ RETRY_BASE_DELAY_SECONDS = float(os.getenv("RAG_RETRY_BASE_DELAY_SECONDS", "0.75
 DB_SCHEMA_CACHE_TTL_SECONDS = float(os.getenv("RAG_DB_SCHEMA_CACHE_TTL_SECONDS", "300.0"))
 DB_QUERY_TIMEOUT_SECONDS = float(os.getenv("RAG_DB_QUERY_TIMEOUT_SECONDS", "8.0"))
 CHIMERTECH_STORE_URL = os.getenv("CHIMERTECH_STORE_URL", "https://chimertech.shop/").strip()
+INVALID_FARM_ID_SENTINELS = frozenset({"", "none", "null", "undefined", "unauthenticated", "all"})
+ALLOWED_PUBLIC_TABLES = frozenset(
+    {
+        "farms",
+        "cattles",
+        "cctv_cameras",
+        "employee_records",
+        "inventory_items",
+        "milk_records",
+        "breeding_records",
+        "calving_records",
+        "heat_records",
+        "pre_calving",
+        "post_calving_records",
+        "bcs_tests",
+        "pashux_cattle_analytics",
+        "cattle_mastitis_tests",
+        "cattle_medication_records",
+        "cattle_vaccination_map",
+        "pregnancy_checks",
+        "pregnancy_monitoring",
+    }
+)
 
 INVENTORY_TOKENS = frozenset(
     {"warehouse", "stock", "stok", "inventory", "godown", "store", "storeroom", "bacha", "baki", "remaining"}
@@ -278,6 +301,61 @@ class VeterinaryRAGEngine:
             raise ValueError(f"Unsafe SQL identifier: {ident!r}")
         return f'"{ident}"'
 
+    @staticmethod
+    def _normalize_farm_id(farm_id: Optional[str]) -> Optional[str]:
+        if farm_id is None:
+            return None
+        cleaned = str(farm_id).strip()
+        if not cleaned or cleaned.lower() in INVALID_FARM_ID_SENTINELS:
+            return None
+        return cleaned
+
+    @staticmethod
+    def _run_async_safe(coro: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+            running = True
+        except RuntimeError:
+            running = False
+        if running:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _runner() -> Any:
+                loop = asyncio.new_event_loop()
+                try:
+                    return loop.run_until_complete(coro)
+                finally:
+                    loop.close()
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                return executor.submit(_runner).result()
+
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    @staticmethod
+    def _farm_scope_clause(
+        tbl_short: str,
+        col_names: List[str],
+        schema: Dict[str, List[Dict[str, str]]],
+        param_idx: int,
+        alias: str = "t",
+    ) -> Optional[str]:
+        if tbl_short == "farms" and "id" in col_names:
+            return f"{alias}.\"id\"::text = ${param_idx}"
+        if "farm_id" in col_names:
+            return f"{alias}.\"farm_id\"::text = ${param_idx}"
+        cattles_cols = {c["name"] for c in schema.get("public.cattles", [])}
+        if "cattle_id" in col_names and {"id", "farm_id"}.issubset(cattles_cols):
+            return (
+                f"EXISTS (SELECT 1 FROM public.\"cattles\" c "
+                f"WHERE c.\"id\" = {alias}.\"cattle_id\" AND c.\"farm_id\"::text = ${param_idx})"
+            )
+        return None
+
     def _get_live_schema(
         self,
         dsn: str,
@@ -312,7 +390,10 @@ class VeterinaryRAGEngine:
                 )
                 schema: Dict[str, List[Dict[str, str]]] = {}
                 for r in rows:
-                    fq_tbl = f"{r['table_schema']}.{r['table_name']}"
+                    tbl_name = r["table_name"]
+                    if tbl_name not in ALLOWED_PUBLIC_TABLES:
+                        continue
+                    fq_tbl = f"{r['table_schema']}.{tbl_name}"
                     schema.setdefault(fq_tbl, []).append(
                         {"name": r["column_name"], "type": r["data_type"]}
                     )
@@ -320,15 +401,11 @@ class VeterinaryRAGEngine:
             finally:
                 await conn.close()
 
-        loop = asyncio.new_event_loop()
-        try:
-            schema = loop.run_until_complete(_fetch_cols())
-            self._schema_cache = schema
-            self._schema_cache_ts = time.monotonic()
-            _log_event("db_schema_refreshed", table_count=len(schema))
-            return schema
-        finally:
-            loop.close()
+        schema = self._run_async_safe(_fetch_cols())
+        self._schema_cache = schema
+        self._schema_cache_ts = time.monotonic()
+        _log_event("db_schema_refreshed", table_count=len(schema))
+        return schema
 
     def _plan_dynamic_read(
         self,
@@ -463,7 +540,16 @@ class VeterinaryRAGEngine:
             "plans": candidate_plans,
         }
 
-    def _retrieve_farm_db_context(self, query: str) -> Optional[Dict[str, Any]]:
+    def _retrieve_farm_db_context(
+        self,
+        query: str,
+        farm_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        safe_farm_id = self._normalize_farm_id(farm_id)
+        if not safe_farm_id:
+            _log_event("farm_db_context_skipped", reason="missing_or_invalid_farm_id")
+            return None
+
         dsn = normalize_asyncpg_dsn(os.getenv("DATABASE_URL"))
         if not dsn:
             return None
@@ -504,19 +590,25 @@ class VeterinaryRAGEngine:
                         checked_tables: List[str] = []
                         for p in plans:
                             _, tbl_name = p["table"].split(".", 1)
+                            if tbl_name not in ALLOWED_PUBLIC_TABLES:
+                                continue
+                            tbl_col_names = [c["name"] for c in schema.get(p["table"], [])]
+                            scope_clause = self._farm_scope_clause(tbl_name, tbl_col_names, schema, param_idx=2, alias="t")
+                            if not scope_clause:
+                                continue
                             q_tbl = f"public.{self._quote_ident(tbl_name)}"
-                            q_cols = ", ".join(self._quote_ident(c) for c in p["columns"])
+                            q_cols = ", ".join(f"t.{self._quote_ident(c)}" for c in p["columns"])
                             order_clause = (
-                                f" ORDER BY {self._quote_ident(p['order_col'])} DESC"
+                                f" ORDER BY t.{self._quote_ident(p['order_col'])} DESC"
                                 if p["order_col"]
                                 else ""
                             )
 
                             if p["id_col"] and id_val is not None:
                                 checked_tables.append(p["table"])
-                                q_id = self._quote_ident(p["id_col"])
-                                sql = f"SELECT {q_cols} FROM {q_tbl} WHERE {q_id} = $1{order_clause} LIMIT 5"
-                                rows = await conn.fetch(sql, id_val)
+                                q_id = f"t.{self._quote_ident(p['id_col'])}"
+                                sql = f"SELECT {q_cols} FROM {q_tbl} t WHERE {q_id} = $1 AND {scope_clause}{order_clause} LIMIT 5"
+                                rows = await conn.fetch(sql, id_val, safe_farm_id)
                                 if rows:
                                     return {
                                         "table": p["table"],
@@ -529,12 +621,12 @@ class VeterinaryRAGEngine:
                             if p["tag_col"] and raw_code:
                                 if p["table"] not in checked_tables:
                                     checked_tables.append(p["table"])
-                                q_tag = self._quote_ident(p["tag_col"])
+                                q_tag = f"t.{self._quote_ident(p['tag_col'])}"
                                 sql = (
-                                    f"SELECT {q_cols} FROM {q_tbl} "
-                                    f"WHERE CAST({q_tag} AS TEXT) = $1{order_clause} LIMIT 5"
+                                    f"SELECT {q_cols} FROM {q_tbl} t "
+                                    f"WHERE CAST({q_tag} AS TEXT) = $1 AND {scope_clause}{order_clause} LIMIT 5"
                                 )
-                                rows = await conn.fetch(sql, str(raw_code))
+                                rows = await conn.fetch(sql, str(raw_code), safe_farm_id)
                                 if rows:
                                     matched_records = [dict(r) for r in rows]
                                     resolved_cattle_id: Optional[int] = None
@@ -552,25 +644,32 @@ class VeterinaryRAGEngine:
                                         for rel_p in plans:
                                             if rel_p["table"] == p["table"]:
                                                 continue
+                                            _, r_tbl_name = rel_p["table"].split(".", 1)
+                                            if r_tbl_name not in ALLOWED_PUBLIC_TABLES:
+                                                continue
                                             rel_cols = schema.get(rel_p["table"], [])
                                             rel_col_names = [c["name"] for c in rel_cols]
+                                            r_scope_clause = self._farm_scope_clause(
+                                                r_tbl_name, rel_col_names, schema, param_idx=2, alias="t"
+                                            )
+                                            if not r_scope_clause:
+                                                continue
                                             for fk in ("cattle_id", "cow_id", "animal_id"):
                                                 if fk in rel_col_names:
-                                                    _, r_tbl_name = rel_p["table"].split(".", 1)
                                                     q_r_tbl = f"public.{self._quote_ident(r_tbl_name)}"
                                                     q_r_cols = ", ".join(
-                                                        self._quote_ident(c) for c in rel_p["columns"]
+                                                        f"t.{self._quote_ident(c)}" for c in rel_p["columns"]
                                                     )
                                                     r_order = (
-                                                        f" ORDER BY {self._quote_ident(rel_p['order_col'])} DESC"
+                                                        f" ORDER BY t.{self._quote_ident(rel_p['order_col'])} DESC"
                                                         if rel_p["order_col"]
                                                         else ""
                                                     )
                                                     r_sql = (
-                                                        f"SELECT {q_r_cols} FROM {q_r_tbl} "
-                                                        f"WHERE {self._quote_ident(fk)} = $1{r_order} LIMIT 3"
+                                                        f"SELECT {q_r_cols} FROM {q_r_tbl} t "
+                                                        f"WHERE t.{self._quote_ident(fk)} = $1 AND {r_scope_clause}{r_order} LIMIT 3"
                                                     )
-                                                    r_rows = await conn.fetch(r_sql, resolved_cattle_id)
+                                                    r_rows = await conn.fetch(r_sql, resolved_cattle_id, safe_farm_id)
                                                     if r_rows:
                                                         related_data[rel_p["table"]] = [dict(rr) for rr in r_rows]
                                                     break
@@ -596,39 +695,42 @@ class VeterinaryRAGEngine:
                             "records": [],
                         }
 
-                    p0 = plans[0]
-                    _, tbl_name = p0["table"].split(".", 1)
-                    q_tbl = f"public.{self._quote_ident(tbl_name)}"
-                    q_cols = ", ".join(self._quote_ident(c) for c in p0["columns"])
-                    order_clause = (
-                        f" ORDER BY {self._quote_ident(p0['order_col'])} DESC"
-                        if p0["order_col"]
-                        else ""
-                    )
-                    sql = f"SELECT {q_cols} FROM {q_tbl}{order_clause} LIMIT 10"
-                    rows = await conn.fetch(sql)
-                    if not rows:
-                        if is_inv_q:
-                            return {
-                                "table": p0["table"],
-                                "query_type": "warehouse_inventory",
-                                "found": False,
-                                "records": [],
-                            }
-                        return None
-                    return {
-                        "table": p0["table"],
-                        "found": True,
-                        "records": [dict(r) for r in rows],
-                    }
+                    for p0 in plans:
+                        _, tbl_name = p0["table"].split(".", 1)
+                        if tbl_name not in ALLOWED_PUBLIC_TABLES:
+                            continue
+                        p0_col_names = [c["name"] for c in schema.get(p0["table"], [])]
+                        scope_clause = self._farm_scope_clause(tbl_name, p0_col_names, schema, param_idx=1, alias="t")
+                        if not scope_clause:
+                            continue
+                        q_tbl = f"public.{self._quote_ident(tbl_name)}"
+                        q_cols = ", ".join(f"t.{self._quote_ident(c)}" for c in p0["columns"])
+                        order_clause = (
+                            f" ORDER BY t.{self._quote_ident(p0['order_col'])} DESC"
+                            if p0["order_col"]
+                            else ""
+                        )
+                        sql = f"SELECT {q_cols} FROM {q_tbl} t WHERE {scope_clause}{order_clause} LIMIT 10"
+                        rows = await conn.fetch(sql, safe_farm_id)
+                        if not rows:
+                            if is_inv_q:
+                                return {
+                                    "table": p0["table"],
+                                    "query_type": "warehouse_inventory",
+                                    "found": False,
+                                    "records": [],
+                                }
+                            return None
+                        return {
+                            "table": p0["table"],
+                            "found": True,
+                            "records": [dict(r) for r in rows],
+                        }
+                    return None
                 finally:
                     await conn.close()
 
-            loop = asyncio.new_event_loop()
-            try:
-                return loop.run_until_complete(_exec())
-            finally:
-                loop.close()
+            return self._run_async_safe(_exec())
 
         try:
             payload = _run_dynamic_query(force_refresh=False)
@@ -1279,6 +1381,7 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
         self,
         user_query: str,
         history: Optional[List[Dict[str, str]]] = None,
+        farm_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         t0 = time.perf_counter()
         query = (user_query or "").strip()
@@ -1321,7 +1424,7 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
             _log_event("nasem_lookup_skipped", error_type=type(e).__name__)
 
         farm_db_context = (
-            self._retrieve_farm_db_context(english_query) if needs_db else None
+            self._retrieve_farm_db_context(english_query, farm_id=farm_id) if needs_db else None
         )
 
         evidence_result = self._retrieve_clinical_evidence(english_query)
@@ -1383,8 +1486,9 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
         self,
         user_query: str,
         history: Optional[List[Dict[str, str]]] = None,
+        farm_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        return await asyncio.to_thread(self.search, user_query, history)
+        return await asyncio.to_thread(self.search, user_query, history, farm_id)
 
     def search_nasem_nutrition(self, query: str) -> Optional[Dict[str, Any]]:
         try:

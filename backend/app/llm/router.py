@@ -69,9 +69,32 @@ INVENTORY_KEYWORDS = (
 )
 
 
+_INVENTORY_STOPWORDS = frozenset({
+    "how", "much", "many", "is", "are", "was", "were", "left", "in", "of", "on", "at",
+    "the", "a", "an", "our", "my", "your", "do", "we", "have", "check", "show", "give",
+    "me", "tell", "what", "which", "any", "there", "here", "still", "total", "leftover",
+    "warehouse", "godown", "store", "storeroom",
+    "stock", "stok", "inventory", "available", "remaining", "balance", "level", "levels",
+    "quantity", "qty", "item", "items", "feed", "please", "sir", "today", "now", "currently",
+    "bacha", "baki", "hai", "hain", "kitna", "kitni", "mein", "ka", "ki", "ke", "kya",
+    "irukku", "evlo", "evvalavu", "la", "unga", "namma", "ulla", "eruku", "theevanam",
+})
+
+
 def _is_inventory_query(lower_text: str) -> bool:
     """Returns True when the user is asking about warehouse/inventory stock levels rather than manger CCTV feeding."""
     return any(kw in lower_text for kw in INVENTORY_KEYWORDS)
+
+
+def _normalize_inventory_item_query(text: Optional[str]) -> Optional[str]:
+    """Extracts a concise item name from natural-language warehouse queries, or None to list all stock."""
+    if not text or not str(text).strip():
+        return None
+    cleaned = re.sub(r"[^\w\s-]", " ", str(text).lower())
+    tokens = [tok for tok in cleaned.split() if len(tok) > 1 and tok not in _INVENTORY_STOPWORDS]
+    if not tokens:
+        return None
+    return " ".join(tokens[:4])
 
 
 def _extract_cattle_tag(text: str) -> Optional[str]:
@@ -401,9 +424,16 @@ class AgentRouter:
                 if t_name == "veterinary_and_products_rag" and not c_args.get("query"):
                     c_args["query"] = user_text
 
+                if t_name == "get_warehouse_inventory" and c_args.get("item_query"):
+                    normalized_item = _normalize_inventory_item_query(c_args["item_query"])
+                    if normalized_item:
+                        c_args["item_query"] = normalized_item
+                    else:
+                        c_args.pop("item_query", None)
+
                 is_today_q = any(w in lower_u for w in ["today", "இன்று", "आज"])
                 is_yester_q = any(w in lower_u for w in ["yesterday", "yester", "நேற்று", "कल"])
-                if t_name in ["get_farm_overview", "get_estrus_and_heat_alerts", "get_feed_and_nutrition", "get_cctv_proof_and_images", "get_milk_yield_records"]:
+                if t_name in ["get_farm_overview", "get_estrus_and_heat_alerts", "get_feed_and_nutrition", "get_milk_yield_records"]:
                     if is_today_q and not c_args.get("target_date"):
                         c_args["target_date"] = "today"
                     elif is_yester_q and not c_args.get("target_date"):
@@ -842,36 +872,36 @@ class AgentRouter:
                     return f"Sir, **Cow {cid}**-ku paal record edhuvum illa."
                 return f"Sir, no milk yield records found for **Cow {cid}**."
             r = recs[0]
-            yield_val = r.get("yield_litres") if r.get("yield_litres") is not None else r.get("milk_yield")
-            session_val = r.get("session") or r.get("milking_session")
+            yield_val = r.get("milk_yield") if r.get("milk_yield") is not None else r.get("yield_litres")
+            unit_val = r.get("unit") or "Litres"
+            raw_session = r.get("milking_session") or r.get("session")
+            session_val = str(raw_session).strip() if raw_session is not None and str(raw_session).strip() else ""
+            session_line_ta = f"\n• **நேரம்:** **{session_val} session**" if session_val else ""
+            session_line_hi = f"\n• **सत्र:** **{session_val} session**" if session_val else ""
+            session_line_en = f"\n• **Session:** **{session_val} session**" if session_val else ""
             if is_tamil:
                 return (
                     f"ஐயா, **மாடு {r.get('cattle_id')}** பால் மகசூல் பதிவு (**{r.get('record_date')}**):\n\n"
-                    f"• **பால் அளவு:** **{yield_val} Litres**\n"
-                    f"• **நேரம்:** **{session_val} session**"
+                    f"• **பால் அளவு:** **{yield_val} {unit_val}**{session_line_ta}"
                 )
             if is_hindi:
                 return (
                     f"सर, **गाय {r.get('cattle_id')}** का दूध रिकॉर्ड (**{r.get('record_date')}**):\n\n"
-                    f"• **दूध उत्पादन:** **{yield_val} Litres**\n"
-                    f"• **सत्र:** **{session_val} session**"
+                    f"• **दूध उत्पादन:** **{yield_val} {unit_val}**{session_line_hi}"
                 )
             if is_hinglish:
                 return (
                     f"Sir, **Cow {r.get('cattle_id')}** ka milk record (**{r.get('record_date')}**):\n\n"
-                    f"• **Milk Yield:** **{yield_val} Litres**\n"
-                    f"• **Session:** **{session_val} session**"
+                    f"• **Milk Yield:** **{yield_val} {unit_val}**{session_line_en}"
                 )
             if is_tanglish:
                 return (
                     f"Sir, **Cow {r.get('cattle_id')}** oda milk yield (**{r.get('record_date')}**):\n\n"
-                    f"• **Milk Yield:** **{yield_val} Litres**\n"
-                    f"• **Session:** **{session_val} session**"
+                    f"• **Milk Yield:** **{yield_val} {unit_val}**{session_line_en}"
                 )
             return (
                 f"Sir, milk yield record for **{r.get('cattle_id')}** (**{r.get('record_date')}**):\n\n"
-                f"• **Milk Yield:** **{yield_val} Litres**\n"
-                f"• **Session:** **{session_val} session**"
+                f"• **Milk Yield:** **{yield_val} {unit_val}**{session_line_en}"
             )
 
         if tool_name == "get_breeding_and_calving_records":
@@ -879,55 +909,59 @@ class AgentRouter:
             c_recs = data.get("calving_records", [])
             if b_recs:
                 b = b_recs[0]
+                b_method = b.get("breeding_method") or b.get("method") or "AI"
+                b_notes = f" ({b.get('notes')})" if b.get("notes") else ""
                 if is_tamil:
                     return (
                         f"ஐயா, **மாடு {b.get('cattle_id')}** கடைசி சினைப்பருவ பதிவு **{b.get('breeding_date')}** அன்று "
-                        f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) மூலம் பதிவாகியுள்ளது."
+                        f"**{b_method}**{b_notes} மூலம் பதிவாகியுள்ளது."
                     )
                 if is_hindi:
                     return (
                         f"सर, **गाय {b.get('cattle_id')}** का अंतिम ब्रीडिंग रिकॉर्ड **{b.get('breeding_date')}** को "
-                        f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) के साथ दर्ज है।"
+                        f"**{b_method}**{b_notes} के साथ दर्ज है।"
                     )
                 if is_hinglish:
                     return (
                         f"Sir, **Cow {b.get('cattle_id')}** ki last breeding **{b.get('breeding_date')}** ko "
-                        f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) se hui thi."
+                        f"**{b_method}**{b_notes} se hui thi."
                     )
                 if is_tanglish:
                     return (
                         f"Sir, **{b.get('cattle_id')}** oda kadaisi breeding **{b.get('breeding_date')}** anru "
-                        f"**AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')}) moolam nadandhuchu."
+                        f"**{b_method}**{b_notes} moolam nadandhuchu."
                     )
                 return (
                     f"Sir, **{b.get('cattle_id')}** was last bred on **{b.get('breeding_date')}** "
-                    f"using **AI straw #{b.get('straw_id')}** ({b.get('method', 'AI')})."
+                    f"via **{b_method}**{b_notes}."
                 )
             if c_recs:
                 c = c_recs[0]
+                c_date = c.get("actual_calving_date") or c.get("expected_calving_date") or c.get("calving_date")
+                c_status = c.get("calving_status") or c.get("status") or "Recorded"
                 if is_tamil:
                     return (
-                        f"ஐயா, **மாடு {c.get('cattle_id')}** கடைசி கன்று ஈன்ற தேதி **{c.get('calving_date')}**.\n\n"
-                        f"• **நிலை:** **{c.get('status')}**"
+                        f"ஐயா, **மாடு {c.get('cattle_id')}** கடைசி கன்று ஈன்ற தேதி **{c_date}**.\n\n"
+                        f"• **நிலை:** **{c_status}**"
                     )
                 if is_hindi:
                     return (
-                        f"सर, **गाय {c.get('cattle_id')}** की अंतिम ब्यात तिथि **{c.get('calving_date')}** है।\n\n"
-                        f"• **स्थिति:** **{c.get('status')}**"
+                        f"सर, **गाय {c.get('cattle_id')}** की अंतिम ब्यात तिथि **{c_date}** है।\n\n"
+                        f"• **स्थिति:** **{c_status}**"
                     )
                 if is_hinglish:
                     return (
-                        f"Sir, **gaay {c.get('cattle_id')}** ki last calving **{c.get('calving_date')}** ko hui hai.\n\n"
-                        f"• **Status:** **{c.get('status')}**"
+                        f"Sir, **gaay {c.get('cattle_id')}** ki last calving **{c_date}** ko hui hai.\n\n"
+                        f"• **Status:** **{c_status}**"
                     )
                 if is_tanglish:
                     return (
-                        f"Sir, **{c.get('cattle_id')}** maadu oda kadaisi calving **{c.get('calving_date')}**.\n\n"
-                        f"• **Status:** **{c.get('status')}** irukku."
+                        f"Sir, **{c.get('cattle_id')}** maadu oda kadaisi calving **{c_date}**.\n\n"
+                        f"• **Status:** **{c_status}** irukku."
                     )
                 return (
-                    f"Sir, **{c.get('cattle_id')}** last calved on **{c.get('calving_date')}**.\n\n"
-                    f"• **Status:** **{c.get('status')}**"
+                    f"Sir, **{c.get('cattle_id')}** calving date: **{c_date}**.\n\n"
+                    f"• **Status:** **{c_status}**"
                 )
             cid = data.get("cattle_id", "")
             if is_tamil:
@@ -1136,7 +1170,8 @@ class AgentRouter:
             }
 
         if _is_inventory_query(lower_u) and "get_warehouse_inventory" in FARM_TOOLS:
-            tool_result = await FARM_TOOLS["get_warehouse_inventory"]["function"](item_query=user_text, farm_id=farm_id)
+            item_q = _normalize_inventory_item_query(user_text)
+            tool_result = await FARM_TOOLS["get_warehouse_inventory"]["function"](item_query=item_q, farm_id=farm_id)
             summary = self._fallback_tool_summary("get_warehouse_inventory", tool_result, user_text, lang=eff_lang)
             return summary, {
                 "executed": True,
