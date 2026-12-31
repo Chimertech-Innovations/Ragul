@@ -14,6 +14,7 @@ from openai import OpenAI
 from app.knowledge.retrieval import hybrid_search
 from app.knowledge.guardrails import check_guardrails
 from app.database.dsn import normalize_asyncpg_dsn
+from app.llm.addressing import format_addressing_instruction, normalize_owner_name
 
 BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(dotenv_path=BACKEND_ENV if BACKEND_ENV.exists() else None, override=False)
@@ -72,7 +73,7 @@ You are RAGUL, the friendly, practical conversational AI supervisor for PashuX D
 
 1. AUTOMATIC LANGUAGE RECOGNITION & STRICT RELEVANCE:
 - Automatically recognize the user's language and script (Tamil script, Tanglish/Romanized Tamil, Hindi/Devanagari script, Hinglish/Romanized Hindi, English, or any other language) and ALWAYS reply 100% in that EXACT language and script—even when the retrieved evidence is in English or when a record is not found.
-- Speak naturally and directly to the farmer without forcing titles or honorifics like "Sir", "Sam Sir", "சாம் சர்", or "सैम सर".
+- Speak naturally and directly to the farmer without forcing titles or honorifics like "Sir", "Madam", "Sam Sir", "ஐயா", "சார்", "சாம் சர்", "सर", or "सैम सर". When a farm owner name is provided, you may address them naturally by name; otherwise keep it gender-neutral.
 - Understand and autocorrect typos, misspellings, irregular grammar, phonetic/spoken phrasing, and code-switching gracefully without mentioning or pointing out the user's mistakes.
 - ALWAYS directly answer what the user asked first. Do NOT include unwanted words, filler, conversational padding, unrequested background notes, or closing remarks.
 - Never mention internal tools, search results, database lookups, knowledge-base limitations, or meta-commentary.
@@ -1150,6 +1151,7 @@ class VeterinaryRAGEngine:
         farm_context: Optional[Dict[str, Any]] = None,
         products_context: Optional[List[Dict[str, Any]]] = None,
         history: Optional[List[Dict[str, str]]] = None,
+        owner_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         unique_sources = list(
@@ -1227,10 +1229,14 @@ class VeterinaryRAGEngine:
             if chimertech_source_label not in unique_sources:
                 unique_sources.append(chimertech_source_label)
 
+        addressing_instruction = format_addressing_instruction(owner_name)
+        normalized_owner = normalize_owner_name(owner_name)
+        owner_block = f"\nFARM OWNER NAME: {normalized_owner}\n" if normalized_owner else ""
+
         prompt = f"""
 Evaluate the retrieved local evidence against the user's question and produce a strictly grounded, voice-friendly response that directly answers what the user asked.
 
-DETECTED USER LANGUAGE: {detected_language}
+DETECTED USER LANGUAGE: {detected_language}{owner_block}
 (CRITICAL: Write TOPIC, CLINICAL_ANSWER, ACTION, PREVENTION, PREVENTION_TIPS, and SPOKEN_RESPONSE 100% in {detected_language}, even if all retrieved excerpts and database records below are in English.)
 
 REAL-TIME CHRONOLOGY:
@@ -1247,7 +1253,7 @@ INSTRUCTIONS:
 - Always answer the user's exact question directly in {detected_language}. Never switch back to plain English unless {detected_language} is "English".
   - If {detected_language} is "Tanglish (Romanized Tamil)", write the entire answer naturally in Romanized Tamil (Tanglish) using the English alphabet (e.g., "Unga maadoda recent BCS score 3.34 ah irukku..."), NOT pure English and NOT Tamil script.
   - If {detected_language} is "Hinglish (Romanized Hindi)", write the entire answer naturally in Romanized Hindi (Hinglish) using the English alphabet (e.g., "Aapki gaay ka milk yield aur health status..."), NOT pure English and NOT Devanagari script.
-  - Speak naturally and directly without adding "Sir" or honorifics.
+  - {addressing_instruction}
   - If LIVE SUPABASE FARM DATABASE RECORDS shows `"found": false` for a queried cattle/cow ID or tag, set STATUS to SUFFICIENT (because the live database was checked) and state clearly in {detected_language} that no record was found for that ID or tag in the farm database, without inventing status details.
   - If LIVE SUPABASE FARM DATABASE RECORDS is for warehouse/inventory stock (`"query_type": "warehouse_inventory"`) and `"found": false`, state clearly in {detected_language} that warehouse stock records are not available in the database—do NOT cite daily feeding records as warehouse stock.
   - If LIVE SUPABASE FARM DATABASE RECORDS includes `related_records`, incorporate relevant details smoothly when answering about that animal.
@@ -1382,6 +1388,7 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
         user_query: str,
         history: Optional[List[Dict[str, str]]] = None,
         farm_id: Optional[str] = None,
+        owner_name: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         t0 = time.perf_counter()
         query = (user_query or "").strip()
@@ -1456,6 +1463,7 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
             farm_context=farm_db_context,
             products_context=products,
             history=history,
+            owner_name=owner_name,
         )
 
         response["detected_language"] = detected_language
@@ -1487,8 +1495,9 @@ SPOKEN_RESPONSE: Direct, voice-ready answer to the user's question in {detected_
         user_query: str,
         history: Optional[List[Dict[str, str]]] = None,
         farm_id: Optional[str] = None,
+        owner_name: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        return await asyncio.to_thread(self.search, user_query, history, farm_id)
+        return await asyncio.to_thread(self.search, user_query, history, farm_id, owner_name)
 
     def search_nasem_nutrition(self, query: str) -> Optional[Dict[str, Any]]:
         try:

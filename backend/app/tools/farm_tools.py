@@ -1706,14 +1706,11 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
             SELECT COALESCE(b.type, 'Unknown') AS breed, COUNT(*) as count,
                    ROUND(
                        AVG(
-                           COALESCE(
-                               CASE
-                                   WHEN NULLIF(BTRIM(c.weight), '') ~ '^[0-9]+(\\.[0-9]+)?$'
-                                       THEN BTRIM(c.weight)::numeric
-                                   ELSE NULL
-                               END,
-                               400.0
-                           )
+                           CASE
+                               WHEN NULLIF(BTRIM(c.weight), '') ~ '[0-9]+(\\.[0-9]+)?'
+                                   THEN (substring(BTRIM(c.weight) FROM '[0-9]+(?:\\.[0-9]+)?'))::numeric
+                               ELSE NULL
+                           END
                        )::numeric,
                        1
                    ) as avg_weight_kg
@@ -1729,12 +1726,39 @@ async def get_farm_herd_summary(farm_id: Optional[str] = None) -> Dict[str, Any]
         breeds = []
 
     total_cows = sum(int(b.get("count", 0)) for b in breeds) if breeds else 0
-    overall_bcs = 3.2
-    overall_weight = (
-        round(sum(float(b.get("avg_weight_kg", 400.0)) * int(b.get("count", 1)) for b in breeds) / total_cows, 1)
-        if total_cows and breeds
-        else 0.0
-    )
+
+    overall_bcs: Optional[float] = None
+    try:
+        bcs_avg_row = await supabase_db.fetch_one(
+            """
+            WITH scoped_bcs AS (
+                SELECT a.bcs_score::numeric AS bcs
+                FROM public.pashux_cattle_analytics a
+                JOIN public.cattles c ON c.id = a.cattle_id
+                WHERE c.farm_id::text = $1 AND a.bcs_score IS NOT NULL
+                UNION ALL
+                SELECT bt.bcs_score::numeric AS bcs
+                FROM public.bcs_tests bt
+                JOIN public.cattles c ON c.id = bt.cattle_id
+                WHERE c.farm_id::text = $1 AND bt.bcs_score IS NOT NULL
+            )
+            SELECT ROUND(AVG(bcs), 2) AS avg_bcs FROM scoped_bcs;
+            """,
+            f_id,
+        )
+        if bcs_avg_row and bcs_avg_row.get("avg_bcs") is not None:
+            overall_bcs = float(bcs_avg_row["avg_bcs"])
+    except Exception:
+        overall_bcs = None
+
+    weighted_num = 0.0
+    weighted_den = 0
+    for b in breeds:
+        if b.get("avg_weight_kg") is not None:
+            cnt = int(b.get("count", 1))
+            weighted_num += float(b["avg_weight_kg"]) * cnt
+            weighted_den += cnt
+    overall_weight: Optional[float] = round(weighted_num / weighted_den, 1) if weighted_den else None
 
     cameras = []
     if await _has_public_table("cctv_cameras"):
