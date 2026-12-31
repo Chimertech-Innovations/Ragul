@@ -70,11 +70,13 @@ export const TalkingRagul3D: React.FC<TalkingRagul3DProps> = ({ onToggleMic, onS
 
     // Priority 1: Self-Introduction & Greetings
     if (
-      text.includes('hello sir') ||
+      text.includes('hello') ||
       text.includes('i am ragul') ||
       text.includes('how can i assist') ||
+      text.includes('how can i help') ||
       text.includes('welcome') ||
       text.includes('வணக்கம்') ||
+      text.includes('नमस्ते') ||
       text.includes('dairy farm ai assistant')
     ) {
       return 'greeting';
@@ -221,7 +223,7 @@ export const TalkingRagul3D: React.FC<TalkingRagul3DProps> = ({ onToggleMic, onS
             ) : (
               <>
                 <Volume2 size={15} className="bubble-icon-pulse text-emerald-400" />
-                <span className="text-emerald-300 font-bold">RAGUL EXPLAINING TO SIR</span>
+                <span className="text-emerald-300 font-bold">RAGUL EXPLAINING</span>
               </>
             )}
           </div>
@@ -239,7 +241,7 @@ export const TalkingRagul3D: React.FC<TalkingRagul3DProps> = ({ onToggleMic, onS
             <span className="text-rose-300 font-semibold tracking-wide">LISTENING ATTENTIVELY...</span>
           </div>
           <div className="bubble-body text-slate-200">
-            "I am listening to your voice, Sir. Please speak your farm query..."
+            "I am listening to your voice. Please speak your farm query..."
           </div>
         </div>
       )}
@@ -248,7 +250,7 @@ export const TalkingRagul3D: React.FC<TalkingRagul3DProps> = ({ onToggleMic, onS
       {interrupted && (
         <div className="tom-interrupted-bubble">
           <Ear size={15} />
-          <span>Listening to your question, Sir...</span>
+          <span>Listening to your question...</span>
         </div>
       )}
 
@@ -375,7 +377,7 @@ export const TalkingRagul3D: React.FC<TalkingRagul3DProps> = ({ onToggleMic, onS
             </span>
           ) : actionState === 'greeting' ? (
             <span className="mic-badge-content badge-greeting">
-              <Sparkles size={14} /> ASSISTING SIR
+              <Sparkles size={14} /> ASSISTING YOU
             </span>
           ) : isListening ? (
             <span className="mic-badge-content badge-hearing">
@@ -395,7 +397,7 @@ export const TalkingRagul3D: React.FC<TalkingRagul3DProps> = ({ onToggleMic, onS
             </span>
           ) : (
             <span className="mic-badge-content">
-              <CheckCircle2 size={14} /> READY FOR SIR
+              <CheckCircle2 size={14} /> READY TO HELP
             </span>
           )}
         </div>

@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     VAD_ENERGY_THRESHOLD: float = 0.038
     
     # TTS Settings
-    TTS_ENGINE: str = "browser_native"
+    TTS_ENGINE: str = "edge_tts"
     DEFAULT_LANGUAGE: str = "ta"
 
 settings = Settings()

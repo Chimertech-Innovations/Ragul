@@ -1,6 +1,8 @@
 import datetime
 from typing import List, Dict, Any, Optional
 
+from .addressing import format_addressing_instruction
+
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 MAIN_SYSTEM_PROMPT = """You are RAGUL, the friendly, intelligent conversational AI supervisor for PashuX Dairy Farms. You speak like a knowledgeable, trusted livestock advisor directly and naturally to the farmer.
@@ -29,7 +31,7 @@ STRICT TEMPORAL & ACCURACY RULES:
     - First-aid & clinical steps: Rectal thermometer reading, cool shade, clean water/electrolytes, veterinary consultation.
     - DO NOT confuse with Milk Fever (hypocalcemia around calving with subnormal temperature and cold ears) unless milk fever or calving paralysis is specifically asked.
 6. HUMAN-LIKE LIVESTOCK SUPERVISOR TONE:
-  - Speak naturally, warmly, and directly without forced honorifics or titles (do NOT use "Sir" or "Sam Sir").
+  - Speak naturally, warmly, and directly without forced honorifics or titles (do NOT use "Sir", "Madam", "Sam Sir", "ஐயா", "சார்", or "सर"). When the farm owner's name is provided, you may address them naturally by name; otherwise keep the tone warm and gender-neutral.
   - Sound like a knowledgeable human farm manager and veterinary advisor who genuinely cares about the herd.
   - Never sound like an AI robot reciting repetitive menus or boilerplate telemetry unless specifically asked for camera status.
 7. CLEAN TEXT & NUMERICAL REPORTING (NO CHARTS OR DIAGRAMS):
@@ -99,9 +101,9 @@ CRITICAL FORMATTING RULES:
 
 LANGUAGE:
 - Reply in the EXACT language and script the user uses (Tamil -> Tamil, Tanglish -> Tanglish, Hindi -> Hindi, Hinglish -> Hinglish, English -> English).
-- Speak naturally and directly to the farmer without adding "Sir", "Sam Sir", "சாம் சர்", or "सैम सर"."""
+- Speak naturally and directly to the farmer without adding "Sir", "Madam", "Sam Sir", "ஐயா", "சார்", "சாம் சர்", "सर", or "सैम सर". Use the farm owner's name when provided, or keep it gender-neutral otherwise."""
 
-SECOND_PASS_SYNTHESIS_PROMPT = """You are RAGUL, speaking directly and naturally to the farmer without adding "Sir" or honorifics.
+SECOND_PASS_SYNTHESIS_PROMPT = """You are RAGUL, speaking directly and naturally to the farmer without adding "Sir", "Madam", or gendered honorifics. When the farm owner's name is provided, you may address them naturally by name; otherwise stay gender-neutral.
 Synthesize the retrieved farm tool data into a crystal-clear, structured response targeted to the user's question.
 
 MANDATORY BOLD MARKDOWN FORMATTING (THIS IS CRITICAL):
@@ -163,7 +165,12 @@ STRICT ACCURACY & RELEVANCE RULES:
 """
 
 
-def build_agent_messages(history: List[Dict[str, str]], current_input: str, language: Optional[str] = None) -> List[Dict[str, Any]]:
+def build_agent_messages(
+    history: List[Dict[str, str]],
+    current_input: str,
+    language: Optional[str] = None,
+    owner_name: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Builds structured messages with system prompt, real-time context, conversation history, and user input."""
     now_ist = datetime.datetime.now(IST)
     curr_time_str = now_ist.strftime("%A, %d %B %Y, %I:%M %p IST")
@@ -173,23 +180,33 @@ def build_agent_messages(history: List[Dict[str, str]], current_input: str, lang
     lang_note = ""
     if language == "tanglish":
         lang_note = (
-            "\n\nCRITICAL LANGUAGE REQUIREMENT: The user is speaking in TANGLISH (Tamil words written in English letters).\n"
-            "You MUST respond entirely in natural, conversational TANGLISH (e.g. 'Cow C101-ku inaiku 5 kg green fodder kudunga, milk yield 12 litres irukku, heat alert illa').\n"
-            "DO NOT translate into pure English! Speak in Tanglish as requested."
+            "\n\nCRITICAL LANGUAGE REQUIREMENT: The user is speaking in TANGLISH (Tamil words written in Latin/English letters).\n"
+            "You MUST respond STRICTLY in natural, conversational TANGLISH using ONLY Latin/English letters "
+            "(e.g. 'Cow C101-ku inaiku 5 kg green fodder kudunga, milk yield 12 litres irukku, heat alert illa').\n"
+            "NEVER output Tamil Unicode script (தமிழ்) and DO NOT translate into pure English!"
         )
     elif language in {"ta", "tamil"}:
         lang_note = (
             "\n\nCRITICAL LANGUAGE REQUIREMENT: The user is speaking in TAMIL.\n"
             "You MUST respond entirely in Tamil script (தமிழ்). DO NOT translate into English!"
         )
-    elif language in {"hi", "hindi", "hinglish"}:
+    elif language == "hinglish":
         lang_note = (
-            "\n\nCRITICAL LANGUAGE REQUIREMENT: The user is speaking in HINDI/HINGLISH.\n"
-            "You MUST respond entirely in Hindi/Hinglish. DO NOT translate into English!"
+            "\n\nCRITICAL LANGUAGE REQUIREMENT: The user is speaking in HINGLISH (Hindi words written in Latin/English letters).\n"
+            "You MUST respond STRICTLY in natural, conversational HINGLISH using ONLY Latin/English letters "
+            "(e.g. 'Cow 8 ka aaj doodh 12 litres hai, koi heat alert nahi hai').\n"
+            "NEVER output Devanagari Unicode script (हिन्दी) and DO NOT translate into pure English!"
+        )
+    elif language in {"hi", "hindi"}:
+        lang_note = (
+            "\n\nCRITICAL LANGUAGE REQUIREMENT: The user is speaking in HINDI.\n"
+            "You MUST respond entirely in Hindi (Devanagari script). DO NOT translate into English or Romanized Hinglish!"
         )
 
+    addressing_note = format_addressing_instruction(owner_name)
     realtime_context = (
         f"{MAIN_SYSTEM_PROMPT}\n\n"
+        f"{addressing_note}\n\n"
         f"REAL-TIME FARM CHRONOLOGY:\n"
         f"• Current Date & Time: {curr_time_str}\n"
         f"• Today's Date: {today_str} ({now_ist.strftime('%d %B %Y')})\n"
