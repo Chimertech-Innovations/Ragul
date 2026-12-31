@@ -39,11 +39,12 @@ from .tools.farm_tools import (
     get_farm_herd_summary,
     get_single_day_cattle_graphical_analytics
 )
+from .llm.addressing import format_greeting
 from .llm.router import tool_router
 from .memory.session_manager import session_manager
 from .audio.vad import vad_processor
 from .audio.stt import stt_engine, detect_language_from_text
-from .audio.tts import tts_engine
+from .audio.tts import tts_engine, build_speech_text, TTS_VOICE_CONFIG
 from .auth import (
     AuthError,
     AuthSettings,
@@ -100,14 +101,22 @@ def _trim_unicode_safe(text: str, max_chars: int) -> str:
     return text[:cut].strip()
 
 
-def _build_tts_url_text(response_text: str) -> str:
-    clean_speech = tts_engine.clean_text(response_text).strip()
+def _build_tts_url_text(
+    response_text: str,
+    language: str = "en",
+    owner_name: Optional[str] = None,
+) -> str:
+    clean_speech = build_speech_text(response_text, lang=language, owner_name=owner_name).strip()
     max_chars = _env_int("TTS_URL_MAX_CHARS", 0)
     return _trim_unicode_safe(clean_speech, max_chars)
 
 
-def _build_ws_snippet(response_text: str) -> str:
-    snippet = re.sub(r'[*_#`~]', '', response_text).strip()
+def _build_ws_snippet(
+    response_text: str,
+    language: str = "en",
+    owner_name: Optional[str] = None,
+) -> str:
+    snippet = build_speech_text(response_text, lang=language, owner_name=owner_name).strip()
     max_chars = _env_int("TTS_SNIPPET_MAX_CHARS", 0)
     return _trim_unicode_safe(snippet, max_chars)
 
@@ -274,6 +283,7 @@ class ChatResponse(BaseModel):
     session_id: str
     user_text: str
     response: str
+    speech_text: Optional[str] = None
     audio_url: Optional[str] = None
     audio_base64: Optional[str] = None
     tool_meta: Optional[Dict[str, Any]] = None
@@ -289,6 +299,7 @@ class ChatResponse(BaseModel):
 class TTSRequest(BaseModel):
     text: str
     language: Optional[str] = "en"
+    owner_name: Optional[str] = None
     return_base64: Optional[bool] = False
 
 
@@ -506,17 +517,23 @@ async def get_farm_analytics_endpoint(http_req: Request, farm_id: Optional[str] 
 @app.get("/api/tts")
 async def get_tts_audio_stream(
     text: str = Query(..., description="Text string to synthesize to speech audio"),
-    language: Optional[str] = Query("en", description="Target language: en, ta, hi, or tanglish")
+    language: Optional[str] = Query("en", description="Target language: en, ta, hi, tanglish, or hinglish"),
+    owner_name: Optional[str] = Query(None, description="Optional farm owner name for natural addressing"),
 ):
     """
     Playable Direct HTTP Audio Link for Text-to-Speech (TTS).
-    Plays immediately in any browser, mobile app, or audio player:
-    <audio src="http://localhost:8000/api/tts?text=Hello+Sir&language=en" autoplay controls />
+    Uses the per-language TTS_VOICE_CONFIG map (en, ta, hi, tanglish, hinglish)
+    with safe fallback to gTTS when a provider key/voice is not configured.
+    <audio src="http://localhost:8000/api/tts?text=Hello&language=en" autoplay controls />
     """
     if not text or not text.strip():
         raise HTTPException(status_code=400, detail="Text query parameter is required.")
 
-    audio_bytes = await tts_engine.synthesize_speech(text, language)
+    audio_bytes, tts_meta = await tts_engine.synthesize_with_meta(
+        text,
+        language=language or "en",
+        owner_name=owner_name,
+    )
     if not audio_bytes:
         raise HTTPException(status_code=500, detail="Failed to synthesize speech audio.")
 
@@ -525,8 +542,12 @@ async def get_tts_audio_stream(
         media_type="audio/mpeg",
         headers={
             "Content-Disposition": "inline; filename=ragul_speech.mp3",
-            "Cache-Control": "public, max-age=3600",
-            "Access-Control-Allow-Origin": "*"
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "X-TTS-Provider": str(tts_meta.get("provider", "edge_tts")),
+            "X-TTS-Voice": str(tts_meta.get("voice", "")),
+            "X-TTS-Language": str(tts_meta.get("voice_language", language or "en")),
+            "X-TTS-Fallback": str(bool(tts_meta.get("fallback_used", False))).lower(),
         }
     )
 
@@ -535,15 +556,25 @@ async def get_tts_audio_stream(
 async def post_tts_audio(request: TTSRequest):
     """
     POST Text-to-Speech endpoint.
+    Uses TTS_VOICE_CONFIG (en, ta, hi, tanglish, hinglish) with safe fallback.
     Returns either raw audio/mpeg stream or JSON with base64 audio data.
     """
     if not request.text or not request.text.strip():
         raise HTTPException(status_code=400, detail="Field 'text' is required.")
 
+    target_lang = request.language or "en"
     if request.return_base64:
-        return await tts_engine.synthesize(request.text, request.language or "en")
+        return await tts_engine.synthesize(
+            request.text,
+            language=target_lang,
+            owner_name=request.owner_name,
+        )
 
-    audio_bytes = await tts_engine.synthesize_speech(request.text, request.language or "en")
+    audio_bytes, tts_meta = await tts_engine.synthesize_with_meta(
+        request.text,
+        language=target_lang,
+        owner_name=request.owner_name,
+    )
     if not audio_bytes:
         raise HTTPException(status_code=500, detail="Failed to synthesize speech audio.")
 
@@ -552,8 +583,12 @@ async def post_tts_audio(request: TTSRequest):
         media_type="audio/mpeg",
         headers={
             "Content-Disposition": "inline; filename=ragul_speech.mp3",
-            "Cache-Control": "public, max-age=3600",
-            "Access-Control-Allow-Origin": "*"
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "X-TTS-Provider": str(tts_meta.get("provider", "edge_tts")),
+            "X-TTS-Voice": str(tts_meta.get("voice", "")),
+            "X-TTS-Language": str(tts_meta.get("voice_language", target_lang)),
+            "X-TTS-Fallback": str(bool(tts_meta.get("fallback_used", False))).lower(),
         }
     )
 
@@ -635,14 +670,15 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
             detected_lang = tool_meta["language"]
     except Exception as e:
         logger.error(f"[ChatText] Error processing user message: {e}", exc_info=True)
+        owner_name = await tool_router.get_owner_name(effective_farm_id)
         if detected_lang in {"ta", "tamil"}:
-            response_text = "வணக்கம் ஐயா! பண்ணை தகவல்களை பெறுவதில் தற்காலிக தாமதம் ஏற்பட்டுள்ளது. நான் உங்களுக்கு உதவ தயாராக உள்ளேன், உங்கள் கேள்வியை மீண்டும் கேட்கலாம்."
+            response_text = f"{format_greeting(owner_name, 'ta')} பண்ணை தகவல்களை பெறுவதில் தற்காலிக தாமதம் ஏற்பட்டுள்ளது. நான் உங்களுக்கு உதவ தயாராக உள்ளேன், உங்கள் கேள்வியை மீண்டும் கேட்கலாம்."
         elif detected_lang in {"hi", "hindi"}:
-            response_text = "नमस्ते सर! फार्म डेटा प्राप्त करने में थोड़ी देरी हो रही है। मैं आपकी सहायता के लिए तैयार हूँ, कृपया अपना प्रश्न दोबारा पूछें।"
+            response_text = f"{format_greeting(owner_name, 'hi')} फार्म डेटा प्राप्त करने में थोड़ी देरी हो रही है। मैं आपकी सहायता के लिए तैयार हूँ, कृपया अपना प्रश्न दोबारा पूछें।"
         elif detected_lang == "tanglish":
-            response_text = "Vanakkam sir! Farm data load aagarathula konjam issue irukku. Naan ungalukku help panna ready-ah irukken, unga question-ah thirumbi kelunga."
+            response_text = f"{format_greeting(owner_name, 'tanglish')} Farm data load aagarathula konjam issue irukku. Naan ungalukku help panna ready-ah irukken, unga question-ah thirumbi kelunga."
         else:
-            response_text = "Hello! There was a brief delay retrieving the live farm data. I am ready to help, please feel free to ask your question again."
+            response_text = f"{format_greeting(owner_name, 'en')} There was a brief delay retrieving the live farm data. I am ready to help, please feel free to ask your question again."
         tool_meta = None
 
     proof_images = tool_meta.get("proof_images") if tool_meta else None
@@ -656,15 +692,16 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
         detected_language=detected_lang
     )
 
-    clean_speech = tts_engine.clean_text(response_text).strip()
-    url_speech_text = _build_tts_url_text(response_text)
+    owner_name = await tool_router.get_owner_name(effective_farm_id)
+    speech_text = build_speech_text(response_text, lang=detected_lang, owner_name=owner_name)
+    url_speech_text = _trim_unicode_safe(speech_text, _env_int("TTS_URL_MAX_CHARS", 0))
     encoded_query = urllib.parse.quote_plus(url_speech_text)
     base_url = _build_public_base_url(http_req)
-    audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
+    audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}&v=edge_tts"
 
     audio_b64 = None
-    if request.return_audio_base64 and clean_speech:
-        tts_res = await tts_engine.synthesize(clean_speech, detected_lang)
+    if request.return_audio_base64 and speech_text:
+        tts_res = await tts_engine.synthesize(speech_text, language=detected_lang, owner_name=owner_name)
         audio_b64 = tts_res.get("audio_base64")
 
     return ChatResponse(
@@ -673,6 +710,7 @@ async def chat_endpoint(http_req: Request, request: ChatRequest):
         session_id=session_id,
         user_text=user_text,
         response=response_text,
+        speech_text=speech_text,
         audio_url=audio_url,
         audio_base64=audio_b64,
         tool_meta=tool_meta if (tool_meta and tool_meta.get("executed")) else None,
@@ -769,14 +807,15 @@ async def chat_audio_upload_endpoint(
             detected_lang = tool_meta["language"]
     except Exception as e:
         logger.error(f"[ChatAudio] Error processing user message: {e}", exc_info=True)
+        owner_name = await tool_router.get_owner_name(effective_farm_id)
         if detected_lang in {"ta", "tamil"}:
-            response_text = "வணக்கம் ஐயா! பண்ணை தகவல்களை பெறுவதில் தற்காலிக தாமதம் ஏற்பட்டுள்ளது. நான் உங்களுக்கு உதவ தயாராக உள்ளேன், உங்கள் கேள்வியை மீண்டும் கேட்கலாம்."
+            response_text = f"{format_greeting(owner_name, 'ta')} பண்ணை தகவல்களை பெறுவதில் தற்காலிக தாமதம் ஏற்பட்டுள்ளது. நான் உங்களுக்கு உதவ தயாராக உள்ளேன், உங்கள் கேள்வியை மீண்டும் கேட்கலாம்."
         elif detected_lang in {"hi", "hindi"}:
-            response_text = "नमस्ते सर! फार्म डेटा प्राप्त करने में थोड़ी देरी हो रही है। मैं आपकी सहायता के लिए तैयार हूँ, कृपया अपना प्रश्न दोबारा पूछें।"
+            response_text = f"{format_greeting(owner_name, 'hi')} फार्म डेटा प्राप्त करने में थोड़ी देरी हो रही है। मैं आपकी सहायता के लिए तैयार हूँ, कृपया अपना प्रश्न दोबारा पूछें।"
         elif detected_lang == "tanglish":
-            response_text = "Vanakkam sir! Farm data load aagarathula konjam issue irukku. Naan ungalukku help panna ready-ah irukken, unga question-ah thirumbi kelunga."
+            response_text = f"{format_greeting(owner_name, 'tanglish')} Farm data load aagarathula konjam issue irukku. Naan ungalukku help panna ready-ah irukken, unga question-ah thirumbi kelunga."
         else:
-            response_text = "Hello! There was a brief delay retrieving the live farm data. I am ready to help, please feel free to ask your question again."
+            response_text = f"{format_greeting(owner_name, 'en')} There was a brief delay retrieving the live farm data. I am ready to help, please feel free to ask your question again."
         tool_meta = None
 
     proof_images = tool_meta.get("proof_images") if tool_meta else None
@@ -790,15 +829,16 @@ async def chat_audio_upload_endpoint(
         detected_language=detected_lang
     )
 
-    clean_speech = tts_engine.clean_text(response_text).strip()
-    url_speech_text = _build_tts_url_text(response_text)
+    owner_name = await tool_router.get_owner_name(effective_farm_id)
+    speech_text = build_speech_text(response_text, lang=detected_lang, owner_name=owner_name)
+    url_speech_text = _trim_unicode_safe(speech_text, _env_int("TTS_URL_MAX_CHARS", 0))
     encoded_query = urllib.parse.quote_plus(url_speech_text)
     base_url = _build_public_base_url(http_req)
-    audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}"
+    audio_url = f"{base_url}/api/tts?text={encoded_query}&language={detected_lang}&v=edge_tts"
 
     audio_b64 = None
-    if return_audio_base64 and clean_speech:
-        tts_res = await tts_engine.synthesize(clean_speech, detected_lang)
+    if return_audio_base64 and speech_text:
+        tts_res = await tts_engine.synthesize(speech_text, language=detected_lang, owner_name=owner_name)
         audio_b64 = tts_res.get("audio_base64")
 
     return {
@@ -807,6 +847,7 @@ async def chat_audio_upload_endpoint(
         "session_id": session_id,
         "transcript": transcribed_text,
         "response": response_text,
+        "speech_text": speech_text,
         "audio_url": audio_url,
         "audio_base64": audio_b64,
         "detected_language": detected_lang,
@@ -942,20 +983,23 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         await chat_history.save(ctx, client_farm_id, session_id, "assistant", response_text, stt_lang)
 
                         proof_images = tool_meta.get("proof_images") if tool_meta else None
-                        clean_snippet = _build_ws_snippet(response_text)
+                        ws_owner_name = await tool_router.get_owner_name(client_farm_id)
+                        ws_speech_text = build_speech_text(response_text, lang=stt_lang, owner_name=ws_owner_name)
+                        clean_snippet = _build_ws_snippet(response_text, language=stt_lang, owner_name=ws_owner_name)
                         encoded_q = urllib.parse.quote_plus(clean_snippet)
-                        audio_link = f"/api/tts?text={encoded_q}&language={stt_lang}"
+                        audio_link = f"/api/tts?text={encoded_q}&language={stt_lang}&v=edge_tts"
 
                         await websocket.send_json({
                             "type": "agent_response",
                             "user_text": user_text,
                             "response_text": response_text,
+                            "speech_text": ws_speech_text,
                             "audio_url": audio_link,
                             "tool_meta": tool_meta,
                             "proof_images": proof_images
                         })
 
-                        tts_audio = await tts_engine.synthesize_speech(response_text, language=stt_lang)
+                        tts_audio = await tts_engine.synthesize_speech(ws_speech_text, language=stt_lang, owner_name=ws_owner_name)
                         if tts_audio:
                             await websocket.send_bytes(tts_audio)
 
@@ -1009,14 +1053,17 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                             await chat_history.save(ctx, farm_id, session_id, "user", user_text, eff_lang)
                             await chat_history.save(ctx, farm_id, session_id, "assistant", response_text, eff_lang)
                             proof_images = tool_meta.get("proof_images") if tool_meta else None
-                            clean_snippet = _build_ws_snippet(response_text)
+                            ws_owner_name = await tool_router.get_owner_name(farm_id)
+                            ws_speech_text = build_speech_text(response_text, lang=eff_lang, owner_name=ws_owner_name)
+                            clean_snippet = _build_ws_snippet(response_text, language=eff_lang, owner_name=ws_owner_name)
                             encoded_q = urllib.parse.quote_plus(clean_snippet)
-                            audio_link = f"/api/tts?text={encoded_q}&language={eff_lang}"
+                            audio_link = f"/api/tts?text={encoded_q}&language={eff_lang}&v=edge_tts"
 
                             await websocket.send_json({
                                 "type": "agent_response",
                                 "user_text": user_text,
                                 "response_text": response_text,
+                                "speech_text": ws_speech_text,
                                 "audio_url": audio_link,
                                 "tool_meta": tool_meta,
                                 "proof_images": proof_images
