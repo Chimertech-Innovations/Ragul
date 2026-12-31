@@ -14,6 +14,9 @@ export interface ChatMessageItem {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  audioUrl?: string;
+  speechText?: string;
+  language?: string;
   tool_meta?: any;
   proof_images?: ProofImageItem[];
   timestamp: string;
@@ -49,12 +52,19 @@ export interface FarmOverviewData {
   }>;
 }
 
+export type VoiceMode = 'manual' | 'handsfree';
+export type SpeechLanguage = 'auto' | 'en' | 'ta' | 'hi' | 'tanglish' | 'hinglish';
+
 interface RagulState {
   sessionId: string;
   farmId: string;
   messages: ChatMessageItem[];
+  voiceMode: VoiceMode;
+  selectedLanguage: SpeechLanguage;
+  audioLevel: number;
   isListening: boolean;
   isSpeaking: boolean;
+  playingMessageId: string | null;
   isProcessing: boolean;
   vadStatus: string;
   interrupted: boolean;
@@ -63,9 +73,13 @@ interface RagulState {
   // Actions
   setSessionId: (sessionId: string) => void;
   setFarmId: (farmId: string) => void;
-  addMessage: (message: Omit<ChatMessageItem, 'id' | 'timestamp'>) => void;
+  addMessage: (message: Omit<ChatMessageItem, 'id' | 'timestamp'> & { id?: string }) => void;
+  setVoiceMode: (mode: VoiceMode) => void;
+  setSelectedLanguage: (lang: SpeechLanguage) => void;
+  setAudioLevel: (level: number) => void;
   setListening: (listening: boolean) => void;
   setSpeaking: (speaking: boolean) => void;
+  setPlayingMessageId: (id: string | null) => void;
   setProcessing: (processing: boolean) => void;
   setVadStatus: (status: string) => void;
   triggerInterruption: () => void;
@@ -80,12 +94,16 @@ export const useRagulStore = create<RagulState>((set) => ({
     {
       id: 'welcome-1',
       role: 'assistant',
-      content: "Hello Sir! I am **RAGUL**, your PashuX AI Dairy Farm Supervisor. How can I help you and your herd today, Sir?",
+      content: "Hello! I am **RAGUL**, your PashuX AI Dairy Farm Supervisor. How can I help you and your herd today?",
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     }
   ],
+  voiceMode: 'manual',
+  selectedLanguage: 'auto',
+  audioLevel: 0,
   isListening: false,
   isSpeaking: false,
+  playingMessageId: null,
   isProcessing: false,
   vadStatus: 'idle',
   interrupted: false,
@@ -107,15 +125,19 @@ export const useRagulStore = create<RagulState>((set) => ({
         ...state.messages,
         {
           ...msg,
-          id: Math.random().toString(36).substring(2, 9),
+          id: msg.id ?? Math.random().toString(36).substring(2, 9),
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         }
       ]
     }));
   },
 
+  setVoiceMode: (voiceMode) => set({ voiceMode }),
+  setSelectedLanguage: (selectedLanguage) => set({ selectedLanguage }),
+  setAudioLevel: (audioLevel) => set({ audioLevel }),
   setListening: (isListening) => set({ isListening }),
   setSpeaking: (isSpeaking) => set({ isSpeaking }),
+  setPlayingMessageId: (playingMessageId) => set({ playingMessageId }),
   setProcessing: (isProcessing) => set({ isProcessing }),
   setVadStatus: (vadStatus) => set({ vadStatus }),
   triggerInterruption: () => set(() => ({ interrupted: true, isSpeaking: false })),
