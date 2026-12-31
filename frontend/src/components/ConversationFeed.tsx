@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useState } from 'react';
-import { User, Copy, Check, Sparkles, Volume2, Camera, Eye, X, ShieldCheck } from 'lucide-react';
-import { useRagulStore, ProofImageItem } from '../store/useRagulStore';
+import { User, Copy, Check, Sparkles, Volume2, Square, Camera, Eye, X, ShieldCheck } from 'lucide-react';
+import { useRagulStore, ChatMessageItem, ProofImageItem } from '../store/useRagulStore';
+import { audioController } from '../services/audioEngine';
 
 type ParsedContentBlock =
   | string
@@ -187,7 +188,25 @@ const FormattedMessageContent: React.FC<{ content: string }> = ({ content }) => 
 };
 
 export const ConversationFeed: React.FC = () => {
-  const { messages, isProcessing, isSpeaking } = useRagulStore();
+  const {
+    messages,
+    isProcessing,
+    isSpeaking,
+    playingMessageId,
+    setPlayingMessageId,
+    setSpeaking,
+    selectedLanguage,
+    farmOverview,
+  } = useRagulStore();
+  const ownerLabel = (() => {
+    const raw = farmOverview?.owner_name?.trim();
+    if (!raw) return 'You';
+    const lower = raw.toLowerCase();
+    if (lower === 'test farmer' || lower === 'ragul farmer' || lower === 'unknown' || lower === 'n/a' || lower === 'none' || lower === 'null') {
+      return 'You';
+    }
+    return raw;
+  })();
   const feedEndRef = useRef<HTMLDivElement>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activeProofModal, setActiveProofModal] = useState<ProofImageItem | null>(null);
@@ -195,6 +214,50 @@ export const ConversationFeed: React.FC = () => {
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isProcessing]);
+
+  useEffect(() => {
+    if (!playingMessageId) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        audioController.stopSpeaking();
+        setSpeaking(false);
+        setPlayingMessageId(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [playingMessageId, setPlayingMessageId, setSpeaking]);
+
+  const handleToggleReadAloud = (msg: ChatMessageItem) => {
+    if (playingMessageId === msg.id) {
+      audioController.stopSpeaking();
+      setSpeaking(false);
+      setPlayingMessageId(null);
+      return;
+    }
+
+    audioController.stopSpeaking();
+    const lang = msg.language || selectedLanguage || 'en';
+    const fallbackText = (msg.speechText || audioController.cleanTextForSpeech(msg.content)).trim();
+    if (!fallbackText) {
+      setSpeaking(false);
+      setPlayingMessageId(null);
+      return;
+    }
+
+    const audioUrl =
+      msg.audioUrl ||
+      `/api/tts?text=${encodeURIComponent(fallbackText)}&language=${encodeURIComponent(lang)}`;
+
+    setPlayingMessageId(msg.id);
+    setSpeaking(true);
+    // Explicitly suppress auto-resume so Read Aloud never unmutes or starts the mic.
+    audioController.playAudioResponse(audioUrl, fallbackText, lang, {
+      suppressAutoResume: true,
+    });
+  };
 
   const copyToClipboard = (id: string, text: string) => {
     navigator.clipboard.writeText(text);
@@ -225,7 +288,7 @@ export const ConversationFeed: React.FC = () => {
                     {isLatestRagul && isSpeaking && <span className="speaking-status-dot" />}
                   </div>
                 )}
-                <span className="role-tag">{msg.role === 'user' ? 'Sir' : 'RAGUL AI'}</span>
+                <span className="role-tag">{msg.role === 'user' ? ownerLabel : 'RAGUL AI'}</span>
                 {isLatestRagul && isSpeaking && (
                   <span className="speaking-badge-compact">
                     <Volume2 size={11} className="pulse-icon" />
@@ -237,13 +300,26 @@ export const ConversationFeed: React.FC = () => {
                 <span className="timestamp-tag">{msg.timestamp}</span>
                 
                 {msg.role === 'assistant' && (
-                  <button
-                    onClick={() => copyToClipboard(msg.id, msg.content)}
-                    className="copy-btn"
-                    title="Copy response"
-                  >
-                    {copiedId === msg.id ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleReadAloud(msg)}
+                      className={`read-aloud-btn ${playingMessageId === msg.id ? 'is-playing' : ''}`}
+                      aria-label={playingMessageId === msg.id ? 'Stop reading message' : 'Read message aloud'}
+                      aria-pressed={playingMessageId === msg.id}
+                      title={playingMessageId === msg.id ? 'Stop reading' : 'Read aloud'}
+                    >
+                      {playingMessageId === msg.id ? <Square size={12} /> : <Volume2 size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(msg.id, msg.content)}
+                      className="copy-btn"
+                      title="Copy response"
+                    >
+                      {copiedId === msg.id ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+                    </button>
+                  </>
                 )}
               </div>
             </div>
