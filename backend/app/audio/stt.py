@@ -63,13 +63,66 @@ def normalize_target_language(language: Optional[str]) -> Optional[str]:
         return "ml"
     return lang_clean
 
+_TANGLISH_DETECTION_WORDS = frozenset({
+    "vanakkam", "vanakam", "vanakom", "vannakam", "vankam",
+    "epdi", "eppadi", "iruka", "irukka", "irukku", "irukinga", "irukkinga", "irukanga",
+    "solu", "sollu", "sollunga", "enaku", "enakku", "unga", "ungal", "ungalukku",
+    "paal", "pal", "maadu", "madu", "maadugal",
+    "ku", "kudunga", "kudukanum", "evvalavu", "evlo", "inaiku", "inniku",
+    "pannunga", "pannalam", "theevanam", "thannir", "enga", "eppo",
+    "aachu", "nadandhuchu", "oda", "paththi", "sonna", "nalla", "enna",
+    "seri", "illa", "illai", "paravala", "vandhucha", "kidaikuma",
+})
+
+_HINGLISH_DETECTION_WORDS = frozenset({
+    "namaste", "namaskar", "namasthe", "gaay", "gai", "doodh", "dudh",
+    "kitna", "kitni", "kitne", "batao", "btao", "bataiye",
+    "kya", "kaise", "kaisi", "hai", "hain", "nahi", "nahin",
+    "ka", "ki", "ke", "ko", "dena", "karo", "karna", "aaj", "pehle", "kahan", "hota",
+})
+
+_TANGLISH_CANONICAL = frozenset(re.sub(r"([a-z])\1+", r"\1", w) for w in _TANGLISH_DETECTION_WORDS)
+_HINGLISH_CANONICAL = frozenset(re.sub(r"([a-z])\1+", r"\1", w) for w in _HINGLISH_DETECTION_WORDS)
+_TANGLISH_SKELETONS = frozenset({"vnkm", "epd", "irkng", "slng"})
+_HINGLISH_SKELETONS = frozenset({"nmst", "nmsth", "nmsk", "bto", "ddh"})
+
+
+def _consonant_skeleton(token: str) -> str:
+    collapsed = re.sub(r"([a-z])\1+", r"\1", token.lower())
+    return re.sub(r"[aeiou]", "", collapsed)
+
+
+def matches_tanglish_token(token: str) -> bool:
+    t = token.lower().strip()
+    if not t or not t.isascii():
+        return False
+    if t in _TANGLISH_DETECTION_WORDS:
+        return True
+    collapsed = re.sub(r"([a-z])\1+", r"\1", t)
+    if collapsed in _TANGLISH_CANONICAL:
+        return True
+    return len(t) >= 5 and _consonant_skeleton(t) in _TANGLISH_SKELETONS
+
+
+def matches_hinglish_token(token: str) -> bool:
+    t = token.lower().strip()
+    if not t or not t.isascii():
+        return False
+    if t in _HINGLISH_DETECTION_WORDS:
+        return True
+    collapsed = re.sub(r"([a-z])\1+", r"\1", t)
+    if collapsed in _HINGLISH_CANONICAL:
+        return True
+    return len(t) >= 4 and _consonant_skeleton(t) in _HINGLISH_SKELETONS
+
+
 def detect_language_from_text(text: str, whisper_detected_lang: Optional[str] = None) -> str:
     """
     Intelligently identifies the language and script of the transcribed text:
     - Tamil script (அ-ஔ) -> 'ta'
     - Hindi / Devanagari script (अ-ह) -> 'hi'
-    - Tanglish (Romanized Tamil words like ku, evvalavu, irukka, etc.) -> 'tanglish'
-    - Hinglish (Romanized Hindi words like kitna, hai, doodh, etc.) -> 'hinglish'
+    - Tanglish (Romanized Tamil, typo-tolerant) -> 'tanglish'
+    - Hinglish (Romanized Hindi, typo-tolerant) -> 'hinglish'
     - English / other -> 'en' (or whisper detected code)
     """
     if not text or not text.strip():
@@ -81,23 +134,15 @@ def detect_language_from_text(text: str, whisper_detected_lang: Optional[str] = 
     if any('\u0900' <= c <= '\u097F' for c in text):
         return "hi"
 
-    # 2. Romanized Indian Languages Check (Tanglish & Hinglish)
-    lower = text.lower()
-    tanglish_words = {
-        "ku", "kudunga", "kudukanum", "evvalavu", "evlo", "irukka", "irukku", "inaiku", "inniku",
-        "pannunga", "pannalam", "sollunga", "paal", "maadu", "theevanam", "thannir", "enga",
-        "eppadi", "eppo", "aachu", "nadandhuchu", "oda", "paththi", "sonna", "nalla", "enna",
-        "seri", "illa", "illai", "paravala", "vandhucha", "kidaikuma"
-    }
-    tokens = set(re.findall(r'\b[a-z]+\b', lower))
-    if len(tokens.intersection(tanglish_words)) >= 1:
+    # 2. Phonetic / typo-tolerant Romanized Indian language detection
+    tokens = re.findall(r'\b[a-z]+\b', text.lower())
+    token_set = set(tokens)
+    has_tanglish = any(matches_tanglish_token(tok) for tok in token_set)
+    has_hinglish = any(matches_hinglish_token(tok) for tok in token_set)
+    # Treat shorthand "h" as Hinglish only when paired with another Hindi/Hinglish cue.
+    if has_tanglish:
         return "tanglish"
-
-    hinglish_words = {
-        "hai", "ka", "ki", "ke", "ko", "kitna", "kitni", "kitne", "dena", "karo", "karna",
-        "bataiye", "batao", "doodh", "gai", "kya", "aaj", "pehle", "kahan", "kaise", "hota"
-    }
-    if len(tokens.intersection(hinglish_words)) >= 1:
+    if has_hinglish or ("h" in token_set and len(token_set) >= 2 and any(w in token_set for w in ("kya", "hai", "cow", "dudh", "doodh", "kitna", "btao", "batao"))):
         return "hinglish"
 
     if whisper_detected_lang:
